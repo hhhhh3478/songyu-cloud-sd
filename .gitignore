@@ -1,0 +1,6 @@
+__pycache__/
+*.py[cod]
+models/
+sd_bin/
+*.log
+.ipynb_checkpoints/
