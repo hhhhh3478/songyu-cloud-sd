@@ -29,11 +29,14 @@
 
 ## 已实现的关键工程细节与可进一步优化点（供 Code Review 参考）
 
-1. **参考图分辨率限流防 2K 编码爆炸 (`MultiModelBackend.generate`)**：
-   - 生成 `1536×2048` (2K) 图像时，将输入给视觉编码器的 `ref_images` 长边限制在 `<= 1024` 并传入 `image_preprocess="target=ref,mode=none"`，避免 `Qwen3-VL-32B` / `8B` 视觉 Token 数量随输出画幅放大 4 倍。
-2. **A100 40GB 显存预算控制**：
-   - `MiniMax-H3` 量化总重约 `34.15 GB`，在 `A100-40GB` 上通过 `--max-vram 36` 利用 `sd-server` 的计算图切分，保留 4GB 显存余量给 2K 24 层 ViT VAE 解码（`--vae-tiling`），避免 `--offload-to-cpu` 把 32B 编码器踢回 CPU。
-3. **潜在可继续打磨方向**：
+1. **对称竖屏 (`3:4`) / 横屏 (`4:3`) 四档分辨率与 GPU 4K 超分 (`MultiModelBackend.generate`)**：
+   - 提供竖屏（`864×1152` / `1152×1536` / `1536×2048` / `2880×3840`）与横屏（`1152×864` / `1536×1152` / `2048×1536` / `3840×2880`）完全对称的四档画幅；
+   - 选择 `4K` 档位时先以 `1.5K` 原生甜点分辨率采样（避免 DiT 超长序列 RoPE 肢体畸变与显存溢出），再通过 `sd-server` 内置的 `POST /sdcpp/v1/upscale` 调用 GPU 端 `RealESRGAN_x4plus` 分块超分重绘至精确 4K。
+2. **参考图比例保持与防 2K 编码爆炸**：
+   - 按参考图自身宽高比（长边限制 `<= 1024`）编码并传入 `image_preprocess="target=ref,mode=none"` 与 `ref_image_args="resize_before_vae=false"`，确保生成 `4:3` 横屏壁纸时不拉宽 `3:4` 竖版参考图人脸，同时避免 2K/4K 输出时视觉 Token 暴增。
+3. **A100 40GB 显存预算控制与 H3 FlashAttention**：
+   - `MiniMax-H3` 启用 `--diffusion-fa` 加速 DiT 与 24 层 ViT VAE 解码；在 `A100-40GB` 上通过 `--max-vram 36` 利用 `sd-server` 计算图切分全上 GPU，避免 `--offload-to-cpu` 将 32B 编码器踢回 CPU。
+4. **潜在可继续打磨方向**：
    - 并发锁与多请求队列互斥（模型切换 `start_engine` 与 `generate` 之间的线程锁 `threading.Lock`）；
    - HuggingFace 下载加速（启用 `hf_transfer` 或并行 `snapshot_download` 缩短 `MiniMax-H3` 首次 34GB 拉取时间）；
    - 参考图 Base64 编码缓存（同一张 `songyu_ref.jpg` 重复生图时复用 PNG Base64 编码结果）；

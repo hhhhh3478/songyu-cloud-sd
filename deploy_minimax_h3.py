@@ -27,17 +27,19 @@ from pathlib import Path
 
 import gradio as gr
 from huggingface_hub import hf_hub_download
-from PIL import Image
+from PIL import Image, ImageFilter
 
 WORK_DIR = Path(".").resolve()
 MODELS_DIR = WORK_DIR / "models"
+UPSCALERS_DIR = MODELS_DIR / "upscalers"
 SD_BIN_DIR = WORK_DIR / "sd_bin"
 DEFAULT_REF_PATH = WORK_DIR / "songyu_ref.jpg"
 
 SD_RELEASE_TAG = "master-982-0518b34-u27b9ddc"
 SD_RELEASE_BASE = f"https://github.com/unslothai/stable-diffusion.cpp/releases/download/{SD_RELEASE_TAG}"
+ESRGAN_URL = "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.1.0/RealESRGAN_x4plus.pth"
 
-# 四大可选国产开源生图模型元数据与基准耗时表（单位：秒，按 864x1152 标准竖屏基准）
+# 四大可选国产开源生图模型元数据与基准耗时表（单位：秒，按 864x1152 / 1152x864 标准画幅基准）
 ENGINE_CATALOG = {
     "qwen_turbo": {
         "tab_title": "⚡ 通义 Qwen-2.1-Turbo（极速锁脸·推荐）",
@@ -47,7 +49,7 @@ ENGINE_CATALOG = {
         "min_ram_gb": 10.0,
         "download_gb": 10.0,
         "load_eta_sec": (35, 75),
-        # 不同显卡在 864x1152 下的预计生图秒数区间 (min_s, max_s)
+        # 不同显卡在标准画幅 (864x1152 / 1152x864) 下的预计生图秒数区间 (min_s, max_s)
         "base_time": {
             "A100": (3, 6),
             "L4": (5, 9),
@@ -65,12 +67,12 @@ ENGINE_CATALOG = {
         "download_gb": 34.1,
         "load_eta_sec": (120, 260),
         "base_time": {
-            "A100": (12, 20),
+            "A100": (10, 18),
             "L4": (45, 72),
             "T4": (135, 190),
             "OTHER": (45, 90),
         },
-        "desc": "全球榜单前四的 331 亿参数巨无霸（含 32B 视觉语言编码器），需系统内存 >= 40GB（Colab 需开「高 RAM」或用 A100）；A100 下全 GPU 直驱极快，L4+高RAM 下约 1~2 分钟出图。",
+        "desc": "全球榜单前四的 331 亿参数巨无霸（含 32B 视觉语言编码器），需系统内存 >= 40GB（选 L4 或 A100 即可）；A100 下全 GPU 直驱极快，L4 下约 1~2 分钟出图。",
     },
     "qwen_hq": {
         "tab_title": "🎨 通义 Qwen-2.1（20步精修锁脸）",
@@ -108,21 +110,41 @@ ENGINE_CATALOG = {
 
 LABEL_TO_ENGINE = {v["label"]: k for k, v in ENGINE_CATALOG.items()}
 
+# 竖屏 (3:4) 与横屏 (4:3) 完全对称的 4 档分辨率选项（已移除方形画幅）
 RES_CHOICES = [
-    "864x1152 (3:4 标准竖屏 · 最快)",
-    "1152x1536 (3:4 超清竖屏 · 推荐)",
-    "1536x2048 (3:4 2K原画竖屏 · 精修)",
-    "1024x1024 (1:1 方形特写)",
-    "1536x1152 (4:3 横版壁纸)",
+    "864x1152 (竖屏 3:4 · 标准快速)",
+    "1152x1536 (竖屏 3:4 · 超清推荐)",
+    "1536x2048 (竖屏 3:4 · 2K原画精修)",
+    "2880x3840 (竖屏 3:4 · 4K超清放大)",
+    "1152x864 (横屏 4:3 · 标准快速)",
+    "1536x1152 (横屏 4:3 · 超清推荐)",
+    "2048x1536 (横屏 4:3 · 2K原画精修)",
+    "3840x2880 (横屏 4:3 · 4K超清放大)",
 ]
 
-# 分辨率相对于 864x1152 (~1.0 MP) 的算力倍率，用于精准估算时间
+# 分辨率相对于标准档 (~1.0 MP) 的原生采样算力倍率（4K 档采用 1.5K 原生采样 + GPU RealESRGAN 超分重绘）
 RES_MULTIPLIER = {
     "864x1152": 1.0,
-    "1024x1024": 1.05,
+    "1152x864": 1.0,
     "1152x1536": 1.75,
     "1536x1152": 1.75,
     "1536x2048": 3.10,
+    "2048x1536": 3.10,
+    "2880x3840": 1.75,
+    "3840x2880": 1.75,
+}
+
+# 4K 档位对应的原生 DiT 采样尺寸与 GPU RealESRGAN 超分附加秒数
+FOUR_K_BASE_MAP = {
+    (2880, 3840): (1152, 1536),
+    (3840, 2880): (1536, 1152),
+}
+
+FOUR_K_UPSCALE_SEC = {
+    "A100": (5, 10),
+    "L4": (7, 14),
+    "T4": (14, 26),
+    "OTHER": (10, 20),
 }
 
 XIANXIA_GLOSSARY = [
@@ -321,22 +343,40 @@ class MultiModelBackend:
         meta = ENGINE_CATALOG[engine_key]
         res_key = res_preset.split()[0].strip()
         mult = RES_MULTIPLIER.get(res_key, 1.0)
+        is_4k = res_key in ("2880x3840", "3840x2880")
+        up_min, up_max = FOUR_K_UPSCALE_SEC.get(self.hw["gpu_tier"], FOUR_K_UPSCALE_SEC["OTHER"]) if is_4k else (0, 0)
+
         # L4 (24GB) 跑 MiniMax-H3 时：32B 编码器在 CPU 耗时固定 (~43~68s)，仅 DiT+VAE 随画幅倍率缩放
         if engine_key == "minimax" and self.hw["gpu_tier"] == "L4":
             cpu_min, cpu_max = (43, 68) if has_ref else (28, 45)
-            est_min = int(round(cpu_min + 12 * mult))
-            est_max = int(round(cpu_max + 22 * mult))
+            est_min = int(round(cpu_min + 12 * mult + up_min))
+            est_max = int(round(cpu_max + 22 * mult + up_max))
             return est_min, est_max
+
         base_min, base_max = meta["base_time"].get(self.hw["gpu_tier"], meta["base_time"]["OTHER"])
         ref_factor = 1.22 if (has_ref and meta["supports_ref"]) else 1.0
-        est_min = max(2, int(round(base_min * mult * ref_factor)))
-        est_max = max(est_min + 2, int(round(base_max * mult * ref_factor)))
+        est_min = max(2, int(round(base_min * mult * ref_factor + up_min)))
+        est_max = max(est_min + 2, int(round(base_max * mult * ref_factor + up_max)))
         return est_min, est_max
+
+    def ensure_esrgan_model(self, progress=None) -> Path:
+        UPSCALERS_DIR.mkdir(parents=True, exist_ok=True)
+        target = UPSCALERS_DIR / "RealESRGAN_x4plus.pth"
+        if target.exists() and target.stat().st_size > 60_000_000:
+            return target
+        if progress:
+            progress(0.88, desc="首次使用 4K 档位：正在下载 RealESRGAN 超分权重 (~64MB)...")
+        tmp_path = UPSCALERS_DIR / "RealESRGAN_x4plus.pth.tmp"
+        urllib.request.urlretrieve(ESRGAN_URL, tmp_path)
+        tmp_path.replace(target)
+        return target
 
     def format_status_banner(self, selected_engine: str, res_preset: str, has_ref: bool) -> str:
         meta = ENGINE_CATALOG[selected_engine]
         est_min, est_max = self.estimate_seconds(selected_engine, res_preset, has_ref)
         res_key = res_preset.split()[0].strip()
+        orient = "竖屏 3:4" if int(res_key.split("x")[0]) < int(res_key.split("x")[1]) else "横屏 4:3"
+        four_k_note = "（含 GPU RealESRGAN 4K 超分重绘）" if res_key in ("2880x3840", "3840x2880") else ""
 
         is_loaded = selected_engine == self.active_engine
         load_min, load_max = meta["load_eta_sec"]
@@ -350,7 +390,7 @@ class MultiModelBackend:
         if selected_engine == "minimax" and self.hw["ram_gb"] < meta["min_ram_gb"]:
             ram_warn = (
                 f"\n> ⚠️ **内存不足预警**：当前实例系统内存仅 `{self.hw['ram_gb']} GB`，而 33B 的 MiniMax-H3 需要 `>= 40 GB` 系统内存"
-                f"（需在 Colab 更改运行时类型里打开 **「高 RAM」** 或选 **A100**），否则切换会因内存不足失败；建议当前机器优先使用上面三个阿里通义模型！"
+                f"（需在 Colab 选择 **L4** 或 **A100**，或给 T4 打开 **「高 RAM」**），否则切换会因内存不足失败；建议当前机器优先使用其余三个阿里通义模型！"
             )
         elif selected_engine == "zimage_turbo" and has_ref:
             ram_warn = "\n> 💡 **提示**：`Z-Image-Turbo` 为纯文生图闪电引擎，生图时会自动忽略参考图并通过文字特征绘制宋玉；如需 **1:1 锁死参考图五官**，请选 `Qwen-Image-2.1-Turbo` 或 `MiniMax-H3`。"
@@ -365,7 +405,7 @@ class MultiModelBackend:
             f"### ⏱️ 实时算力与速度预估面板\n"
             f"- **当前云端显卡**：`{self.hw['gpu_name']}`（显存 `{self.hw['vram_gb']} GB` ｜ 系统内存 `{self.hw['ram_gb']} GB`）\n"
             f"- **所选模型状态**：`{meta['short_name']}` — {load_badge}\n"
-            f"- **预计单张生图耗时（`{res_key}`）**：**约 `{est_min} ~ {est_max} 秒` / 张**{actual_note}\n"
+            f"- **预计单张生图耗时（`{res_key}` {orient}）**：**约 `{est_min} ~ {est_max} 秒` / 张**{four_k_note}{actual_note}\n"
             f"- **模型特点**：{meta['desc']}{ram_warn}"
         )
 
@@ -505,6 +545,7 @@ class MultiModelBackend:
             )
 
         self.stop_server()
+        UPSCALERS_DIR.mkdir(parents=True, exist_ok=True)
         paths = self.download_models(engine, progress=progress)
 
         if progress:
@@ -522,6 +563,8 @@ class MultiModelBackend:
             str(paths["llm"]),
             "--vae",
             str(paths["vae"]),
+            "--hires-upscalers-dir",
+            str(UPSCALERS_DIR),
             "--sampling-method",
             "euler",
             "--vae-tiling",
@@ -537,6 +580,7 @@ class MultiModelBackend:
                 "minimax-h3-image",
                 "--rng",
                 "cpu",
+                "--diffusion-fa",
             ]
             # A100 40GB/80GB/H100 (显存 >=38GB): 总权重 34.1GB 可上 GPU，用 --max-vram 预留 4GB 2K 解码缓冲区，避免 32B 编码器落到 CPU 慢跑 4 分钟！
             if self.hw["vram_gb"] >= 38.0:
@@ -694,7 +738,9 @@ class MultiModelBackend:
 
             meta = ENGINE_CATALOG[target_engine]
             w_str, h_str = resolution_preset.split("x")
-            width, height = int(w_str.strip()), int(h_str.strip().split()[0])
+            out_w, out_h = int(w_str.strip()), int(h_str.strip().split()[0])
+            is_4k = (out_w, out_h) in FOUR_K_BASE_MAP
+            gen_w, gen_h = FOUR_K_BASE_MAP[(out_w, out_h)] if is_4k else (out_w, out_h)
             seed_val = int(seed) if seed is not None else -1
 
             use_ref = (ref_image is not None) and meta["supports_ref"]
@@ -703,22 +749,24 @@ class MultiModelBackend:
 
             payload: dict = {
                 "prompt": final_prompt,
-                "width": width,
-                "height": height,
+                "width": gen_w,
+                "height": gen_h,
                 "seed": seed_val,
                 "output_format": "png",
             }
 
             if use_ref:
                 buf = io.BytesIO()
-                # 将参考图控制在约 768~1024 长边同比例输入并禁用多余拉伸，避免 2K 输出时视觉编码耗时暴增 4 倍！
-                scale = min(1.0, 1024.0 / float(max(width, height)))
-                ref_w = max(256, (int(width * scale) // 32) * 32)
-                ref_h = max(256, (int(height * scale) // 32) * 32)
+                # 严格保持参考图自身宽高比（如 3:4 竖图在生成 4:3 横屏壁纸时绝不横向拉宽宋玉脸型），长边限制 <=1024
+                orig_w, orig_h = ref_image.size
+                scale = min(1.0, 1024.0 / float(max(orig_w, orig_h)))
+                ref_w = max(256, (int(orig_w * scale) // 32) * 32)
+                ref_h = max(256, (int(orig_h * scale) // 32) * 32)
                 ref_rgb = ref_image.convert("RGB").resize((ref_w, ref_h), Image.LANCZOS)
                 ref_rgb.save(buf, format="PNG")
                 payload["ref_images"] = [base64.b64encode(buf.getvalue()).decode("ascii")]
                 payload["image_preprocess"] = "target=ref,mode=none"
+                payload["ref_image_args"] = "resize_before_vae=false"
 
             gen_start = time.time()
             progress(0.05, desc=f"已提交 GPU（预计总耗时 {est_min}~{est_max}s）...")
@@ -740,7 +788,7 @@ class MultiModelBackend:
                 "vae_encode": "正在提取宋玉 3D 参考图五官特征",
                 "sampling": "正在 GPU 上极速采样",
                 "vae_decode": "正在解码超清画面纹理",
-                "encoding": "正在压缩输出 PNG",
+                "encoding": "正在压缩输出图像",
             }
 
             while True:
@@ -757,21 +805,53 @@ class MultiModelBackend:
                 zh_stage = stage_names.get(stage, stage)
 
                 if comp is not None and tot:
-                    frac = 0.22 + 0.68 * (float(comp) / float(tot))
+                    frac = 0.20 + (0.62 if is_4k else 0.70) * (float(comp) / float(tot))
                     progress(
-                        min(frac, 0.93),
+                        min(frac, 0.86 if is_4k else 0.93),
                         desc=f"{zh_stage} ({comp}/{tot} 步 · 已用 {elapsed_s}s / 预计 {est_min}~{est_max}s)",
                     )
                 elif stage == "vae_decode":
-                    progress(0.95, desc=f"{zh_stage} (已用 {elapsed_s}s / 预计 {est_min}~{est_max}s)")
+                    progress(0.86 if is_4k else 0.95, desc=f"{zh_stage} (已用 {elapsed_s}s / 预计 {est_min}~{est_max}s)")
                 else:
-                    progress(0.16, desc=f"{zh_stage} (已用 {elapsed_s}s / 预计 {est_min}~{est_max}s)")
+                    progress(0.15, desc=f"{zh_stage} (已用 {elapsed_s}s / 预计 {est_min}~{est_max}s)")
 
                 if status == "completed":
                     b64_img = job["result"]["images"][0]["b64_json"]
                     out_im = Image.open(io.BytesIO(base64.b64decode(b64_img)))
+
+                    if is_4k:
+                        self.ensure_esrgan_model(progress=progress)
+                        elapsed_s = round(time.time() - gen_start, 1)
+                        progress(
+                            0.92,
+                            desc=f"正在 GPU 上执行 RealESRGAN 4K 超分重绘 -> {out_w}x{out_h} (已用 {elapsed_s}s)...",
+                        )
+                        try:
+                            up_req = urllib.request.Request(
+                                f"{self.base_url}/sdcpp/v1/upscale",
+                                data=json.dumps(
+                                    {
+                                        "image": b64_img,
+                                        "tile_size": 256,
+                                        "output_format": "png",
+                                    }
+                                ).encode("utf-8"),
+                                headers={"Content-Type": "application/json"},
+                                method="POST",
+                            )
+                            with urllib.request.urlopen(up_req, timeout=180) as uresp:
+                                up_data = json.loads(uresp.read().decode("utf-8"))
+                            up_b64 = up_data["images"][0]["b64_json"]
+                            up_im = Image.open(io.BytesIO(base64.b64decode(up_b64)))
+                            out_im = up_im.resize((out_w, out_h), Image.LANCZOS)
+                        except Exception as up_exc:
+                            print(f"[4K 超分回退] GPU ESRGAN 异常 ({up_exc})，启用高精度 Lanczos 锐化放大")
+                            out_im = out_im.resize((out_w, out_h), Image.LANCZOS).filter(
+                                ImageFilter.UnsharpMask(radius=1.4, percent=115, threshold=2)
+                            )
+
                     self.last_actual_sec = round(time.time() - gen_start, 1)
-                    progress(1.0, desc=f"生成完成！实际耗时 {self.last_actual_sec}s")
+                    progress(1.0, desc=f"生成完成 ({out_w}x{out_h})！实际耗时 {self.last_actual_sec}s")
                     updated_banner = self.format_status_banner(target_engine, resolution_preset, ref_image is not None)
                     return out_im, final_prompt, updated_banner
                 elif status in ("failed", "cancelled"):
@@ -838,7 +918,7 @@ def build_ui(backend: MultiModelBackend) -> gr.Blocks:
                     res_dropdown = gr.Dropdown(
                         choices=RES_CHOICES,
                         value=initial_res,
-                        label="📐 画幅分辨率（切换分辨率会实时更新预计耗时）",
+                        label="📐 画幅方向与分辨率（竖屏4档 + 横屏对称4档，最高支持 4K 超清放大）",
                     )
                     seed_input = gr.Number(value=-1, precision=0, label="🎲 随机种子 (-1 为每次随机)")
 
