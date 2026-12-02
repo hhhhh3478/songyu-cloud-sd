@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
 """
-国产多模型云端 GPU 图生图工作台 (Multi-Model Cloud GPU Image-to-Image Studio)
+海内外六大模型自由切换 · 云端 GPU 图生图工作台 (Multi-Model Cloud GPU Image-to-Image Studio)
 核心特性：
   1. 纯图生图 / 多图参考融合架构（支持同时插入 1~4 张原图，在提示词中用 图1~图4 精准调度）
-  2. 网页顶部横向选项卡自由切换 6 款国产开源图生图大模型（无纯文生图凑数模型）：
+  2. 网页顶部横向选项卡自由切换 6 款海内外顶尖开源图生图大模型（无纯文生图模型）：
      - 阿里通义 Qwen-Image-2.1-Turbo（8步多图极速编辑 · 默认首选）
+     - 黑森林 FLUX.3 Image Klein（16步2026最新一代海外多图旗舰 · 写实质感顶级）
+     - Bria AI Fibo 2.0 Edit Turbo（4步 VLM 视觉双流专精改图 · 超极速强遵循）
      - 阿里通义 Qwen-Image-Edit-2511（20步专精一致性修图 · 防画面漂移）
-     - 美团 LongCat-Image-Edit-Turbo（8步轻量双语修图 · 低显存友好）
      - 阿里通义 Qwen-Image-2.1 标准精修版（20步高细节多图编辑）
-     - 蚂蚁百灵 LLaDA-Image-Turbo-Edit（4步超极速单图指令改图）
      - 稀宇 MiniMax-H3-Image（33.1B 超巨型旗舰 · 6步多图参考编辑）
-  3. 内置本地轻量大语言模型（Qwen3-4B-Instruct-2507 + llama.cpp CPU 推理，零显存占用），一键流式优化/扩写图生图提示词
+  3. 内置本地轻量大语言模型（Qwen3-4B-Instruct-2507 + llama.cpp CPU 推理，零显存占用），支持按期望字数一键流式优化提示词
   4. 竖屏 (3:4) 与横屏 (4:3) 对称 4 档分辨率（最高支持 2880x3840 / 3840x2880 GPU RealESRGAN 4K 超分放大）与实时耗时预估
 """
 
@@ -59,7 +59,7 @@ PROMPT_LLM_FILE = "Qwen3-4B-Instruct-2507-Q4_K_M.gguf"
 
 ESRGAN_URL = "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.1.0/RealESRGAN_x4plus.pth"
 
-# 6 款国产开源【图生图 / 多图参考编辑】大模型配置与标准画幅 (864x1152 / 1152x864) 单图基准耗时表
+# 6 款海内外顶尖开源【图生图 / 多图参考编辑】大模型配置与标准画幅 (864x1152 / 1152x864) 单图基准耗时表
 ENGINE_CATALOG = {
     "qwen_turbo": {
         "tab_title": "⚡ 通义 Qwen-2.1-Turbo（极速多图·推荐）",
@@ -77,6 +77,38 @@ ENGINE_CATALOG = {
         },
         "desc": "兼顾极速出图与多图理解：原生支持同时传入 1~4 张参考图进行换装、换背景、主体融合或局部重绘，仅需 8 步采样。",
     },
+    "flux3_klein": {
+        "tab_title": "🔥 黑森林 FLUX.3 Klein（16步海外旗舰）",
+        "label": "🔥 Black Forest Labs FLUX.3 Image Klein（2026最新一代海外多图编辑旗舰 · 写实质感顶级）",
+        "short_name": "黑森林 FLUX.3 Image Klein (16步多图版)",
+        "max_refs": 4,
+        "min_ram_gb": 10.0,
+        "download_gb": 6.5,
+        "load_eta_sec": (25, 55),
+        "base_time": {
+            "A100": (5, 9),
+            "L4": (8, 14),
+            "T4": (24, 42),
+            "OTHER": (14, 28),
+        },
+        "desc": "德国黑森林实验室（FLUX 原班团队）2026 最新轻量旗舰，仅 6.5GB 极速全驻显存，原生支持多图参考编辑，写实摄影光影、质感与指令遵循极强。",
+    },
+    "fibo2_edit_turbo": {
+        "tab_title": "✨ Bria Fibo-2.0-Edit（4步VLM极速修图）",
+        "label": "✨ Bria AI Fibo 2.0 Edit Turbo（4步VLM视觉双流专精改图 · 超快强遵循）",
+        "short_name": "Bria Fibo 2.0 Edit Turbo (4步VLM修图版)",
+        "max_refs": 4,
+        "min_ram_gb": 11.0,
+        "download_gb": 11.2,
+        "load_eta_sec": (30, 65),
+        "base_time": {
+            "A100": (3, 6),
+            "L4": (5, 9),
+            "T4": (16, 28),
+            "OTHER": (10, 20),
+        },
+        "desc": "Bria AI 专为多图编辑训练的 4 步蒸馏模型，与 FLUX.3 共享 Qwen3-VL-4B 与 VAE；同时具备「视觉多模态看图 + DiT 空间双流」对齐，改图极快且严格遵循指令。",
+    },
     "qwen_edit_2511": {
         "tab_title": "🎯 通义 Qwen-Edit-2511（专精一致性修图）",
         "label": "🎯 阿里通义 Qwen-Image-Edit-2511（20步专精修图 · 多主体防漂移）",
@@ -93,22 +125,6 @@ ENGINE_CATALOG = {
         },
         "desc": "通义专门针对「图像编辑与多图一致性」强化的修图大模型（启用 zero_cond_t 防画面漂移），人物/商品跨图保持度与几何结构极稳。",
     },
-    "longcat_edit_turbo": {
-        "tab_title": "🐱 美团 LongCat-Edit-Turbo（8步轻量修图）",
-        "label": "🐱 美团 LongCat-Image-Edit-Turbo（6B 8步双语极速修图 · 低显存友好）",
-        "short_name": "美团 LongCat-Image-Edit-Turbo (8步修图版)",
-        "max_refs": 4,
-        "min_ram_gb": 10.0,
-        "download_gb": 10.4,
-        "load_eta_sec": (30, 65),
-        "base_time": {
-            "A100": (3, 6),
-            "L4": (5, 9),
-            "T4": (15, 26),
-            "OTHER": (10, 20),
-        },
-        "desc": "美团开源 6B 蒸馏图像编辑模型，与 Qwen-Edit-2511 共享视觉编码器，8 步极速精准改图，擅长中英文指令局部修改与文字替换，T4 亦可流畅全驻显存。",
-    },
     "qwen_hq": {
         "tab_title": "🎨 通义 Qwen-2.1（20步高细节多图）",
         "label": "🎨 阿里通义 Qwen-Image-2.1 标准版（20步非蒸馏精修 · 多图高细节）",
@@ -124,22 +140,6 @@ ENGINE_CATALOG = {
             "OTHER": (26, 48),
         },
         "desc": "与 Qwen-2.1-Turbo 共享编码器与 VAE（切换仅需增量下载主干），完整 20 步 CFG 引导采样，支持 1~4 张原图精细纹理融合及透明背景指令。",
-    },
-    "llada_edit_turbo": {
-        "tab_title": "🐜 蚂蚁 LLaDA-Edit-Turbo（4步极速单图）",
-        "label": "🐜 蚂蚁百灵 LLaDA-Image-Turbo-Edit（4步超极速单图改图 · SigVQ 语义保持）",
-        "short_name": "蚂蚁百灵 LLaDA-Image-Turbo-Edit (4步单图版)",
-        "max_refs": 1,
-        "min_ram_gb": 12.0,
-        "download_gb": 18.8,
-        "load_eta_sec": (45, 95),
-        "base_time": {
-            "A100": (3, 5),
-            "L4": (4, 8),
-            "T4": (14, 25),
-            "OTHER": (9, 18),
-        },
-        "desc": "蚂蚁集团 InclusionAI 扩散语言模型引导的 4 步超极速修图引擎（通过 SigVQ 编码器锁定「原图 1」结构语义，仅读取单张主图）。",
     },
     "minimax": {
         "tab_title": "👑 稀宇 MiniMax-H3（33B 旗舰多图）",
@@ -161,10 +161,10 @@ ENGINE_CATALOG = {
 
 TAB_ORDER = (
     "qwen_turbo",
+    "flux3_klein",
+    "fibo2_edit_turbo",
     "qwen_edit_2511",
-    "longcat_edit_turbo",
     "qwen_hq",
-    "llada_edit_turbo",
     "minimax",
 )
 
@@ -532,15 +532,24 @@ class LocalPromptOptimizer:
                     continue
 
     def translate_edit_to_english(self, zh_text: str, tag_fmt: str = "<Picture {i}>") -> str:
-        """将包含 图1~图4 的中文修图指令精准翻译为英文（供 MiniMax-H3 / LLaDA-Edit 使用）。"""
+        """极速将含 图1~图4 的中文修图指令译为英文（优先毫秒级 GTX 接口，避免阻塞 CPU 小模型）。"""
         norm_text = normalize_cn_image_refs(zh_text)
-        for i in range(1, 5):
-            norm_text = norm_text.replace(f"图{i}", tag_fmt.format(i=i))
-
         if not contains_chinese(norm_text):
+            for i in range(1, 5):
+                norm_text = norm_text.replace(f"图{i}", tag_fmt.format(i=i))
             return norm_text
 
-        if self.ready and self.proc is not None and self.proc.poll() is None:
+        masked = norm_text
+        for i in range(1, 5):
+            masked = masked.replace(f"图{i}", f" IMGREFTOKEN{i} ")
+
+        translated = None
+        try:
+            translated = google_gtx_translate(masked)
+        except Exception:
+            translated = None
+
+        if not translated and self.ready and self.proc is not None and self.proc.poll() is None:
             try:
                 payload = {
                     "messages": [
@@ -548,14 +557,14 @@ class LocalPromptOptimizer:
                             "role": "system",
                             "content": (
                                 "Translate the following Chinese image-editing instruction into concise, natural English. "
-                                "Keep any <Picture 1>, <Picture 2>, <Picture 3>, <Picture 4> tags and any quoted text exactly intact. "
+                                "Keep any IMGREFTOKEN1..4 placeholders and any quoted text exactly intact. "
                                 "Output ONLY the English translation without explanations."
                             ),
                         },
-                        {"role": "user", "content": norm_text},
+                        {"role": "user", "content": masked},
                     ],
                     "temperature": 0.15,
-                    "max_tokens": 260,
+                    "max_tokens": 300,
                     "stream": False,
                 }
                 req = urllib.request.Request(
@@ -566,16 +575,14 @@ class LocalPromptOptimizer:
                 )
                 with urllib.request.urlopen(req, timeout=25) as resp:
                     res = json.loads(resp.read().decode("utf-8"))
-                out = self._clean_llm_output(res["choices"][0]["message"]["content"])
-                if out:
-                    return out
+                translated = self._clean_llm_output(res["choices"][0]["message"]["content"])
             except Exception:
-                pass
+                translated = None
 
-        try:
-            return google_gtx_translate(norm_text)
-        except Exception:
-            return norm_text
+        result = translated or masked
+        for i in range(1, 5):
+            result = re.sub(rf"IMGREFTOKEN\s*{i}", tag_fmt.format(i=i), result, flags=re.IGNORECASE)
+        return re.sub(r"\s+", " ", result).strip()
 
 
 class Img2ImgStudioBackend:
@@ -660,11 +667,6 @@ class Img2ImgStudioBackend:
                 f"\n> ⚠️ **内存不足预警**：当前实例系统内存仅 `{self.hw['ram_gb']} GB`，而 33B 的 MiniMax-H3 需要 `>= 40 GB` 系统内存"
                 f"（请在 Colab 选 **L4** / **A100**，或为 T4 开启 **「高 RAM」**）；当前机器建议优先使用其余 5 款模型！"
             )
-        elif selected_engine == "llada_edit_turbo" and num_refs > 1:
-            extra_warn = (
-                "\n> 💡 **单图引擎提示**：`蚂蚁百灵 LLaDA-Edit-Turbo` 仅支持单张主图改图，生图时将自动读取第 1 张上传的原图；"
-                "如需 **多图融合（图1+图2+...）**，请点击上方通义 `Qwen`、美团 `LongCat` 或 `MiniMax-H3` 选项卡。"
-            )
 
         actual_note = (
             f" ｜ 上一张实测耗时：**`{self.last_actual_sec} 秒`**"
@@ -693,27 +695,25 @@ class Img2ImgStudioBackend:
                 "llm": hf_download_isolated("unsloth/MiniMax-H3-GGUF", "qwen3vl_32b_minimax_h3-Q4_K_M.gguf"),
                 "vae": hf_download_isolated("MiniMaxAI/MiniMax-H3-Image", "vae/diffusion_pytorch_model.safetensors"),
             }
+        elif engine == "flux3_klein":
+            return {
+                "dit": hf_download_isolated("leejet/flux-3-image-klein-GGUF", "flux3-image-klein-Q5_K.gguf"),
+                "llm": hf_download_isolated("Qwen/Qwen3-VL-4B-Instruct-GGUF", "Qwen3VL-4B-Instruct-Q4_K_M.gguf"),
+                "vae": hf_download_isolated("Comfy-Org/Fibo-2.0", "vae/flux2-vae.safetensors"),
+            }
+        elif engine == "fibo2_edit_turbo":
+            return {
+                "dit": hf_download_isolated("Comfy-Org/Fibo-2.0", "diffusion_models/fibo2_edit_turbo_int8_convrot.safetensors"),
+                "llm": hf_download_isolated("Qwen/Qwen3-VL-4B-Instruct-GGUF", "Qwen3VL-4B-Instruct-Q4_K_M.gguf"),
+                "mmproj": hf_download_isolated("Qwen/Qwen3-VL-4B-Instruct-GGUF", "mmproj-Qwen3VL-4B-Instruct-F16.gguf"),
+                "vae": hf_download_isolated("Comfy-Org/Fibo-2.0", "vae/flux2-vae.safetensors"),
+            }
         elif engine == "qwen_edit_2511":
             return {
                 "dit": hf_download_isolated("unsloth/Qwen-Image-Edit-2511-GGUF", "qwen-image-edit-2511-Q4_K_M.gguf"),
                 "llm": hf_download_isolated("unsloth/Qwen2.5-VL-7B-Instruct-GGUF", "Qwen2.5-VL-7B-Instruct-UD-Q4_K_XL.gguf"),
                 "mmproj": hf_download_isolated("unsloth/Qwen2.5-VL-7B-Instruct-GGUF", "mmproj-F16.gguf"),
                 "vae": hf_download_isolated("Comfy-Org/Qwen-Image_ComfyUI", "split_files/vae/qwen_image_vae.safetensors"),
-            }
-        elif engine == "longcat_edit_turbo":
-            return {
-                "dit": hf_download_isolated("vantagewithai/LongCat-Image-Edit-Turbo-GGUF", "LongCat-Image-Edit-Turbo-Q5_K_M.gguf"),
-                "llm": hf_download_isolated("unsloth/Qwen2.5-VL-7B-Instruct-GGUF", "Qwen2.5-VL-7B-Instruct-UD-Q4_K_XL.gguf"),
-                "mmproj": hf_download_isolated("unsloth/Qwen2.5-VL-7B-Instruct-GGUF", "mmproj-F16.gguf"),
-                "vae": hf_download_isolated("Comfy-Org/z_image_turbo", "split_files/vae/ae.safetensors"),
-            }
-        elif engine == "llada_edit_turbo":
-            return {
-                "dit": hf_download_isolated("fszontagh/LLaDA-Image-Turbo-GGUF", "llada-image-turbo-q8_0.gguf"),
-                "llm": hf_download_isolated("fszontagh/LLaDA-Image-Turbo-GGUF", "llada-image-turbo-text_encoder-q4_K.gguf"),
-                "connectors": hf_download_isolated("fszontagh/LLaDA-Image-Turbo-GGUF", "llada-image-turbo-connectors-edit.safetensors"),
-                "vae": hf_download_isolated("inclusionAI/LLaDA-Image-Turbo", "vae/diffusion_pytorch_model.safetensors"),
-                "tokenizer": hf_download_isolated("inclusionAI/LLaDA-Image-Turbo", "tokenizer/tokenizer.json"),
             }
         elif engine == "qwen_hq":
             return {
@@ -802,6 +802,30 @@ class Img2ImgStudioBackend:
             else:
                 cmd.append("--offload-to-cpu")
 
+        elif engine == "flux3_klein":
+            cmd += [
+                "--steps",
+                "16",
+                "--cfg-scale",
+                "1.0",
+                "--diffusion-fa",
+            ]
+            if self.hw["vram_gb"] < 12.0:
+                cmd.append("--offload-to-cpu")
+
+        elif engine == "fibo2_edit_turbo":
+            cmd += [
+                "--llm_vision",
+                str(paths["mmproj"]),
+                "--steps",
+                "4",
+                "--cfg-scale",
+                "1.0",
+                "--diffusion-fa",
+            ]
+            if self.hw["vram_gb"] < 15.0:
+                cmd.append("--offload-to-cpu")
+
         elif engine == "qwen_edit_2511":
             cmd += [
                 "--llm_vision",
@@ -814,37 +838,6 @@ class Img2ImgStudioBackend:
                 "3",
                 "--model-args",
                 "qwen_image_zero_cond_t=true",
-                "--diffusion-fa",
-            ]
-            if self.hw["vram_gb"] < 21.0:
-                budget = max(10.0, round(self.hw["vram_gb"] - 2.0, 1))
-                cmd += ["--max-vram", str(budget)]
-
-        elif engine == "longcat_edit_turbo":
-            cmd += [
-                "--llm_vision",
-                str(paths["mmproj"]),
-                "--steps",
-                "8",
-                "--cfg-scale",
-                "1.0",
-                "--flow-shift",
-                "3",
-                "--diffusion-fa",
-            ]
-            if self.hw["vram_gb"] < 14.0:
-                cmd.append("--offload-to-cpu")
-
-        elif engine == "llada_edit_turbo":
-            cmd += [
-                "--tokenizer",
-                str(paths["tokenizer"]),
-                "--embeddings-connectors",
-                str(paths["connectors"]),
-                "--steps",
-                "4",
-                "--cfg-scale",
-                "1.0",
                 "--diffusion-fa",
             ]
             if self.hw["vram_gb"] < 21.0:
@@ -942,16 +935,16 @@ class Img2ImgStudioBackend:
                 en_inst = f"Edit <Picture 1>. {en_inst}"
             return en_inst
 
-        elif engine == "llada_edit_turbo":
-            return self.prompt_llm.translate_edit_to_english(norm_zh, tag_fmt="the input image")
+        elif engine == "fibo2_edit_turbo":
+            # Fibo 2.0 多图指令原生使用 <image_1>, <image_2>...
+            return self.prompt_llm.translate_edit_to_english(norm_zh, tag_fmt="<image_{i}>")
 
-        elif engine == "longcat_edit_turbo":
-            # 美团 LongCat 原生支持中英双语编辑指令
-            return norm_zh
+        elif engine == "flux3_klein":
+            # FLUX.3 Image Klein 英文指令遵循最精准
+            return self.prompt_llm.translate_edit_to_english(norm_zh, tag_fmt="image {i}")
 
         else:
-            # 通义 Qwen-2.1-Turbo / Qwen-Edit-2511 / Qwen-2.1：底层前缀为 Picture 1:, Picture 2:...
-            # 多图时将 图1 -> 图1 (Picture 1) 做显式对齐，确保多图元素提取 100% 精准
+            # 通义 Qwen-2.1-Turbo / Qwen-Edit-2511 / Qwen-2.1：原生精通中文，多图时对齐 Picture N
             aligned = norm_zh
             if num_refs >= 2:
                 for i in range(1, num_refs + 1):
@@ -1167,12 +1160,12 @@ def build_ui(backend: Img2ImgStudioBackend) -> gr.Blocks:
     initial_res = RES_CHOICES[1]  # 默认 1152x1536 超清推荐档
     opt_mode_choices = list(OPTIMIZE_MODES.keys())
 
-    with gr.Blocks(title="国产多模型云端 GPU 图生图工作台") as demo:
-        gr.Markdown("# 🖼️ 国产六大模型自由切换 · 云端 GPU 图生图 / 多图融合工作台")
+    with gr.Blocks(title="海内外六大模型 · 云端 GPU 图生图工作台") as demo:
+        gr.Markdown("# 🖼️ 海内外六大模型自由切换 · 云端 GPU 图生图 / 多图融合工作台")
         selected_engine_state = gr.State(value=initial_engine)
         backup_prompt_state = gr.State(value="")
 
-        gr.Markdown("### 👇 1. 点击【模型选项卡】切换不同国产图生图大模型（自动联动刷新预计耗时）")
+        gr.Markdown("### 👇 1. 点击【模型选项卡】切换不同图生图大模型（自动联动刷新预计耗时）")
         tab_items = {}
         with gr.Tabs(selected=initial_engine):
             for eng_key in TAB_ORDER:
