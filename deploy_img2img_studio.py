@@ -470,9 +470,14 @@ class LocalPromptOptimizer:
         cleaned = re.sub(r"^(优化后的提示词|润色后的提示词|改写结果|提示词)[：:]\s*", "", cleaned).strip()
         return cleaned.strip('"“”')
 
-    def stream_optimize(self, user_prompt: str, mode_label: str, num_images: int):
+    def stream_optimize(self, user_prompt: str, mode_label: str, num_images: int, target_len: int = 120):
         self.ensure_ready()
         mode_guide = OPTIMIZE_MODES.get(mode_label, next(iter(OPTIMIZE_MODES.values())))
+        target_len = max(20, min(500, int(target_len or 120)))
+        low_len = max(15, int(round(target_len * 0.85)))
+        high_len = int(round(target_len * 1.15))
+        max_tok = max(160, min(1024, int(target_len * 2.2) + 80))
+
         img_context = (
             f"当前用户共上传了 {max(1, num_images)} 张参考原图，编号依次为："
             + "、".join(f"「图{i}」" for i in range(1, max(1, num_images) + 1))
@@ -488,16 +493,16 @@ class LocalPromptOptimizer:
             "1. 只输出一段可直接喂给图生图大模型的中文提示词正文，不要输出任何解释、寒暄、分点标题或 Markdown 符号。\n"
             "2. 只有当用户上传了多张图或在原话中提到了图1/图2等编号时，才使用「图1」「图2」准确指代对应原图元素；绝不要凭空捏造不存在的图片编号，也不要编造原图中未提及的具体人物姓名或无关剧情。\n"
             "3. 若用户要求在画面中生成或修改特定文字，请将该目标文字用英文双引号 \"\" 括起来。\n"
-            "4. 篇幅控制在 60 ~ 160 字之间，语义凝练、指代清晰、画面感强。"
+            f"4. 严格控制输出篇幅在约 {target_len} 个中文字左右（{low_len} ~ {high_len} 字之间），字数越少越凝练精准，字数越多越丰富细腻，避免凑废话。"
         )
         payload = {
             "messages": [
                 {"role": "system", "content": sys_prompt},
-                {"role": "user", "content": f"请优化这句图生图指令：{normalize_cn_image_refs(user_prompt)}"},
+                {"role": "user", "content": f"请按约 {target_len} 字的篇幅优化这句图生图指令：{normalize_cn_image_refs(user_prompt)}"},
             ],
             "temperature": 0.45,
             "top_p": 0.9,
-            "max_tokens": 320,
+            "max_tokens": max_tok,
             "stream": True,
         }
         req = urllib.request.Request(
@@ -995,6 +1000,7 @@ class Img2ImgStudioBackend:
         self,
         current_prompt: str,
         opt_mode: str,
+        target_len: int,
         prev_backup: str,
         img1: Image.Image | None,
         img2: Image.Image | None,
@@ -1006,14 +1012,15 @@ class Img2ImgStudioBackend:
             raise gr.Error("请先在提示词输入框里写一句您的改图想法（例如：把图1人物换上图2的外套，背景改成夜景街头），再点优化！")
 
         refs = self.collect_ref_images(img1, img2, img3, img4)
+        desired = max(20, min(500, int(target_len or 120)))
         backup = raw
-        yield raw, backup, "⏳ 正在唤醒本地 `Qwen3-4B-Instruct` 小模型流式润色提示词..."
+        yield raw, backup, f"⏳ 正在唤醒本地 `Qwen3-4B-Instruct` 小模型按约 `{desired} 字` 流式润色提示词..."
         try:
             latest = raw
-            for partial in self.prompt_llm.stream_optimize(raw, opt_mode, len(refs)):
+            for partial in self.prompt_llm.stream_optimize(raw, opt_mode, len(refs), target_len=desired):
                 latest = partial
-                yield latest, backup, "✍️ 本地 `Qwen3-4B-Instruct` 正在实时扩写提示词..."
-            yield latest, backup, "✅ 提示词优化完成（如需恢复原话可点右侧「撤回优化前原话」）"
+                yield latest, backup, f"✍️ 本地 `Qwen3-4B-Instruct` 正在扩写中（当前 `{len(latest)} 字` / 期望 `{desired} 字`）..."
+            yield latest, backup, f"✅ 提示词优化完成（实际 `{len(latest)} 字` / 期望 `{desired} 字`，如需恢复可点「撤回优化前原话」）"
         except Exception as exc:
             traceback.print_exc()
             raise gr.Error(f"本地提示词小模型调用出错：{exc}")
@@ -1214,10 +1221,17 @@ def build_ui(backend: Img2ImgStudioBackend) -> gr.Blocks:
                         value=opt_mode_choices[0],
                         label="🧠 本地提示词小模型 (Qwen3-4B-Instruct) 优化侧重",
                     )
+                    opt_len_slider = gr.Slider(
+                        minimum=30,
+                        maximum=400,
+                        step=10,
+                        value=120,
+                        label="📏 期望优化后的提示词字数 / 词量（约 N 字，可拖动或直接输入数字）",
+                    )
                     with gr.Row():
                         opt_btn = gr.Button("✨ 用本地小模型优化提示词", variant="secondary")
                         undo_btn = gr.Button("↩️ 撤回优化前原话", size="sm")
-                    llm_status_md = gr.Markdown("💡 *写一句简短想法后点击「用本地小模型优化提示词」，本地 Qwen3-4B 将自动补全保真约束与画面细节（不占用显卡显存）。*")
+                    llm_status_md = gr.Markdown("💡 *写一句简短想法、调好期望字数后点击「用本地小模型优化提示词」，本地 Qwen3-4B 将自动补全保真约束与画面细节（不占用显卡显存）。*")
 
                 with gr.Row():
                     res_dropdown = gr.Dropdown(
@@ -1269,7 +1283,7 @@ def build_ui(backend: Img2ImgStudioBackend) -> gr.Blocks:
 
         opt_btn.click(
             backend.optimize_prompt_handler,
-            inputs=[prompt_box, opt_mode_radio, backup_prompt_state, *img_inputs],
+            inputs=[prompt_box, opt_mode_radio, opt_len_slider, backup_prompt_state, *img_inputs],
             outputs=[prompt_box, backup_prompt_state, llm_status_md],
         )
 
