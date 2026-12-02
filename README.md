@@ -1,46 +1,32 @@
-# 《凡人修仙传 · 宋玉》国产四大旗舰多模型云端 GPU 生图工作台 (`songyu-cloud-sd`)
+# 国产六大模型自由切换 · 云端 GPU 图生图 / 多图融合工作台
 
-面向 **Google Colab (T4 16GB / L4 24GB / A100 40GB·80GB / G4 96GB)** 及通用 Linux CUDA 云端实例定制的国产开源生图大模型一体化 WebUI 部署方案。
+面向 **Google Colab (T4 16GB / L4 24GB / A100 40GB·80GB / G4 96GB)** 及通用 Linux CUDA 云端实例构建的**纯图生图（Image-to-Image / Multi-Image Reference Editing）**工作台。
 
-底层基于预编译 CUDA 版 [`unslothai/stable-diffusion.cpp`](https://github.com/unslothai/stable-diffusion.cpp) (`sd-server` HTTP 守护进程 + GGUF 量化推理)，前端采用 **Gradio** 构建全中文提示词输入、顶部横向 **【四大模型热切换选项卡】**、内置宋玉 3D 原图五官锁脸及动态显卡耗时估算面板。
-
----
-
-## 核心文件结构
-
-- `deploy_minimax_h3.py`：主程序（硬件探测、`sd-server` 生命周期与热切换管理、HuggingFace GGUF 权重按需拉取、中英仙侠术语翻译、动态耗时预估、Gradio 选项卡 UI）。
-- `宋玉_多模型自由切换生图台.ipynb`：开箱即用的 Google Colab 笔记本（内嵌 `songyu_ref.jpg` 与完整启动流程）。
-- `songyu_ref.jpg`：预置 `768×1024`（3:4）宋玉国漫 3D 建模参考图，用于多模态生图引擎锁死人物五官与白玉冠/白羽发饰。
-- `requirements.txt`：Python 依赖（仅需 `huggingface_hub`、`gradio`、`pillow`）。
-- `archive_v1/`：早期迭代版本归档（仅供历史参考，无需审阅）。
+底层基于预编译 CUDA 版 [`unslothai/stable-diffusion.cpp`](https://github.com/unslothai/stable-diffusion.cpp) (`sd-server`)，同时集成预编译 [`llama.cpp`](https://github.com/ggml-org/llama.cpp) (`llama-server` CPU 零显存运行 **`Qwen3-4B-Instruct-2507`**) 作为**本地提示词润色小模型**。
 
 ---
 
-## 支持热切换的 4 款国产开源模型
+## 核心特性
 
-| 引擎 Key | 模型名称 | 权重组合 (GGUF / Safetensors) | 采样步数 | 角色锁脸 (`ref_images`) | 显存/内存策略 (`MultiModelBackend.start_engine`) |
+1. **多原图槽位输入 (`图1` ~ `图4`)**：
+   - 支持同时上传 **1 ~ 4 张参考原图**，在下方提示词输入框中可直接通过 `图1`、`图2`、`图3`、`图4` 指定不同原图的人物、服装、道具、构图或场景融合关系。
+2. **内置本地轻量大语言模型 (`Qwen3-4B-Instruct-2507`) 优化提示词**：
+   - 无预设固定模板，直接输入一句口语化改图需求，点击 **「✨ 用本地小模型优化提示词」** 即可流式扩写为结构清晰的图生图指令（含保真约束、多图指代对齐与光影质感补充），支持一键撤回原话；全程走 CPU 内存推理，**零 GPU 显存占用**。
+3. **6 款国产开源【图生图 / 图像编辑】大模型顶部选项卡热切换**（不含纯文生图凑数模型）：
+
+| 引擎 Key | 模型名称 | 出品团队 | 采样步数 | 最大原图数 | 权重规模与显存策略 |
 | :--- | :--- | :--- | :---: | :---: | :--- |
-| `qwen_turbo` *(默认)* | **阿里通义 Qwen-Image-2.1-Turbo** | `qwen-image-2.1-turbo-Q4_K_M.gguf` + `Qwen3-VL-8B` (`UD-Q3_K_XL` + `mmproj-F16`) + BF16 VAE (~10.0 GB) | 8 步 | 支持 | `>=14GB` 全驻显存 (`--diffusion-fa`)；`<14GB` 启用 `--offload-to-cpu` |
-| `minimax` | **MiniMax-H3-Image (33.1B)** | `minimax_h3_image_pruned-UD-Q4_K_XL.gguf` (13.6GB) + `qwen3vl_32b_minimax_h3-Q4_K_M.gguf` (18.2GB) + 24层 ViT VAE (2.34GB) | 6 步 | 支持 | `>=38GB` (A100/G4/H100) 启用 `--max-vram (VRAM-4GB)` 全 GPU 加速；`20~38GB` (L4) 启用 `--backend te=cpu`；`<20GB` 启用 `--offload-to-cpu`（需系统 RAM `>=40GB`） |
-| `qwen_hq` | **阿里通义 Qwen-Image-2.1 标准版** | `qwen-image-2.1-Q5_K_M.gguf` + `Qwen3-VL-8B` + BF16 VAE (~11.2 GB) | 20 步 | 支持 | `>=16GB` 全驻显存；`<16GB` 启用 `--max-vram 13.5` |
-| `zimage_turbo` | **阿里通义 Z-Image-Turbo (6B)** | `z_image_turbo-Q4_K_M.gguf` + `Qwen3-4B-Instruct` (`Q4_K_M`) + `ae.safetensors` (~7.6 GB) | 9 步 | 纯文生图 | `>=10GB` 全驻显存 (`--diffusion-fa`) |
+| `qwen_turbo` *(默认)* | **Qwen-Image-2.1-Turbo** | 阿里通义 | 8 步 | 4 张 | `~10.0 GB` (`>=14GB` 全驻显存) |
+| `qwen_edit_2511` | **Qwen-Image-Edit-2511** | 阿里通义 | 20 步 | 4 张 | `~17.9 GB` (`zero_cond_t=true` 防漂移；L4/A100 全驻显存，T4 自动切分) |
+| `longcat_edit_turbo` | **LongCat-Image-Edit-Turbo** | 美团 LongCat | 8 步 | 4 张 | `~10.4 GB` (与 2511 共享 `Qwen2.5-VL-7B`，T4/L4/A100 均可全驻显存) |
+| `qwen_hq` | **Qwen-Image-2.1 标准精修版** | 阿里通义 | 20 步 | 4 张 | `~11.2 GB` (与 2.1-Turbo 共享 `Qwen3-VL-8B` 与 VAE) |
+| `llada_edit_turbo` | **LLaDA-Image-Turbo-Edit** | 蚂蚁百灵 | 4 步 | 1 张 | `~18.8 GB` (扩散语言模型 + `SigVQ` 单图 4 步极速改图) |
+| `minimax` | **MiniMax-H3-Image (33.1B)** | 稀宇科技 | 6 步 | 4 张 | `~34.1 GB` (A100/G4 全 GPU 加速，L4 `te=cpu`，需系统内存 `>=40GB`) |
 
----
-
-## 已实现的关键工程细节与可进一步优化点（供 Code Review 参考）
-
-1. **对称竖屏 (`3:4`) / 横屏 (`4:3`) 四档分辨率与 GPU 4K 超分 (`MultiModelBackend.generate`)**：
-   - 提供竖屏（`864×1152` / `1152×1536` / `1536×2048` / `2880×3840`）与横屏（`1152×864` / `1536×1152` / `2048×1536` / `3840×2880`）完全对称的四档画幅；
-   - 选择 `4K` 档位时先以 `1.5K` 原生甜点分辨率采样（避免 DiT 超长序列 RoPE 肢体畸变与显存溢出），再通过 `sd-server` 内置的 `POST /sdcpp/v1/upscale` 调用 GPU 端 `RealESRGAN_x4plus` 分块超分重绘至精确 4K。
-2. **参考图比例保持与防 2K 编码爆炸**：
-   - 按参考图自身宽高比（长边限制 `<= 1024`）编码并传入 `image_preprocess="target=ref,mode=none"` 与 `ref_image_args="resize_before_vae=false"`，确保生成 `4:3` 横屏壁纸时不拉宽 `3:4` 竖版参考图人脸，同时避免 2K/4K 输出时视觉 Token 暴增。
-3. **A100 40GB 显存预算控制与 H3 FlashAttention**：
-   - `MiniMax-H3` 启用 `--diffusion-fa` 加速 DiT 与 24 层 ViT VAE 解码；在 `A100-40GB` 上通过 `--max-vram 36` 利用 `sd-server` 计算图切分全上 GPU，避免 `--offload-to-cpu` 将 32B 编码器踢回 CPU。
-4. **潜在可继续打磨方向**：
-   - 并发锁与多请求队列互斥（模型切换 `start_engine` 与 `generate` 之间的线程锁 `threading.Lock`）；
-   - HuggingFace 下载加速（启用 `hf_transfer` 或并行 `snapshot_download` 缩短 `MiniMax-H3` 首次 34GB 拉取时间）；
-   - 参考图 Base64 编码缓存（同一张 `songyu_ref.jpg` 重复生图时复用 PNG Base64 编码结果）；
-   - `sd-server` 日志句柄生命周期管理与异常健康检查自动拉起。
+4. **对称竖屏 (`3:4`) 与横屏 (`4:3`) 四档画幅（最高 4K）**：
+   - 竖屏：`864×1152` / `1152×1536` / `1536×2048` / `2880×3840 (4K)`
+   - 横屏：`1152×864` / `1536×1152` / `2048×1536` / `3840×2880 (4K)`
+   - 4K 档位采用 `1.5K` 原生甜点采样 + GPU 端 `RealESRGAN_x4plus` 超分重绘。
 
 ---
 
@@ -48,5 +34,5 @@
 
 ```bash
 pip install -r requirements.txt
-python3 deploy_minimax_h3.py --engine auto --port 7868 --share
+python3 deploy_img2img_studio.py --engine auto --port 7868 --share
 ```
