@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-海内外六大模型自由切换 · 云端 GPU 图生图工作台 (Multi-Model Cloud GPU Image-to-Image Studio)
+多模型云端 GPU 图生图工作台 (Multi-Model Cloud GPU Image-to-Image Studio)
 核心特性：
   1. 纯图生图 / 多图参考融合架构（支持同时插入 1~4 张原图，在提示词中用 图1~图4 精准调度）
   2. 网页顶部横向选项卡自由切换 6 款海内外顶尖开源图生图大模型（无纯文生图模型）：
@@ -10,7 +10,9 @@
      - 阿里通义 Qwen-Image-Edit-2511（20步专精一致性修图 · 防画面漂移）
      - 阿里通义 Qwen-Image-2.1 标准精修版（20步高细节多图编辑）
      - 稀宇 MiniMax-H3-Image（33.1B 超巨型旗舰 · 6步多图参考编辑）
-  3. 内置本地轻量大语言模型（Qwen3-4B-Instruct-2507 + llama.cpp CPU 推理，零显存占用），支持按期望字数一键流式优化提示词
+  3. 内置 5 款可选 GGUF 语言模型（默认 Qwen3-8B，llama.cpp CUDA -ngl 99 GPU 推理，显存不足自动让出/懒加载重启），
+     一键流式优化提示词，并自动校验字数（不足扩写、超长精简，最多 2 轮）
+  5. 深色 Gradio 新界面：顶部 GPU/显存/语言模型状态栏、原图对比滑块、下载、设为原图继续编辑、历史记录
   4. 竖屏 (3:4) 与横屏 (4:3) 对称 4 档分辨率（最高支持 2880x3840 / 3840x2880 GPU RealESRGAN 4K 超分放大）与实时耗时预估
 """
 
@@ -19,6 +21,8 @@ import atexit
 import base64
 import importlib.util
 import io
+import math
+import statistics
 import json
 import os
 import re
@@ -50,16 +54,48 @@ SD_RELEASE_TAG = "master-982-0518b34-u27b9ddc"
 SD_RELEASE_BASE = f"https://github.com/unslothai/stable-diffusion.cpp/releases/download/{SD_RELEASE_TAG}"
 
 LLAMA_RELEASE_TAG = "b12921"
-LLAMA_TAR_URL = (
-    f"https://github.com/ggml-org/llama.cpp/releases/download/{LLAMA_RELEASE_TAG}/"
-    f"llama-{LLAMA_RELEASE_TAG}-bin-ubuntu-x64.tar.gz"
-)
-PROMPT_LLM_REPO = "unsloth/Qwen3-4B-Instruct-2507-GGUF"
-PROMPT_LLM_FILE = "Qwen3-4B-Instruct-2507-Q4_K_M.gguf"
+LLAMA_RELEASE_BASE = f"https://github.com/ggml-org/llama.cpp/releases/download/{LLAMA_RELEASE_TAG}"
+LLAMA_CUDA_TAR_URL = f"{LLAMA_RELEASE_BASE}/llama-{LLAMA_RELEASE_TAG}-bin-ubuntu-cuda-12.8-x64.tar.gz"
+LLAMA_CUDART_TAR_URL = f"{LLAMA_RELEASE_BASE}/cudart-llama-{LLAMA_RELEASE_TAG}-bin-ubuntu-cuda-12.8-x64.tar.gz"
+LLAMA_CPU_TAR_URL = f"{LLAMA_RELEASE_BASE}/llama-{LLAMA_RELEASE_TAG}-bin-ubuntu-x64.tar.gz"
+DEFAULT_PROMPT_MODEL = "qwen3_8b"
+# vram_gb：Q4_K_M 权重 + 4K 上下文 KV 缓存的显存估算（GB）
+PROMPT_MODEL_CATALOG = {
+    "qwen3_4b_2507": {
+        "label": "Qwen3-4B-Instruct-2507（轻快）",
+        "repo": "unsloth/Qwen3-4B-Instruct-2507-GGUF",
+        "file": "Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
+        "vram_gb": 3.2,
+    },
+    "qwen3_8b": {
+        "label": "Qwen3-8B（默认推荐）",
+        "repo": "unsloth/Qwen3-8B-GGUF",
+        "file": "Qwen3-8B-Q4_K_M.gguf",
+        "vram_gb": 5.8,
+    },
+    "glm4_9b": {
+        "label": "GLM-4-9B-0414（中文文笔）",
+        "repo": "unsloth/GLM-4-9B-0414-GGUF",
+        "file": "GLM-4-9B-0414-Q4_K_M.gguf",
+        "vram_gb": 6.6,
+    },
+    "qwen3_14b": {
+        "label": "Qwen3-14B（高质量）",
+        "repo": "unsloth/Qwen3-14B-GGUF",
+        "file": "Qwen3-14B-Q4_K_M.gguf",
+        "vram_gb": 9.8,
+    },
+    "gemma3_12b": {
+        "label": "Gemma-3-12B-it（海外多语言）",
+        "repo": "unsloth/gemma-3-12b-it-GGUF",
+        "file": "gemma-3-12b-it-Q4_K_M.gguf",
+        "vram_gb": 8.6,
+    },
+}
 
 ESRGAN_URL = "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.1.0/RealESRGAN_x4plus.pth"
 
-# 6 款海内外顶尖开源【图生图 / 多图参考编辑】大模型配置与标准画幅 (864x1152 / 1152x864) 单图基准耗时表
+# 图生图 / 多图参考编辑模型配置；耗时由当前环境实测校准。
 ENGINE_CATALOG = {
     "qwen_turbo": {
         "tab_title": "⚡ 通义 Qwen-2.1-Turbo（极速多图·推荐）",
@@ -68,13 +104,6 @@ ENGINE_CATALOG = {
         "max_refs": 4,
         "min_ram_gb": 10.0,
         "download_gb": 10.0,
-        "load_eta_sec": (35, 75),
-        "base_time": {
-            "A100": (4, 7),
-            "L4": (6, 11),
-            "T4": (18, 32),
-            "OTHER": (12, 25),
-        },
         "desc": "兼顾极速出图与多图理解：原生支持同时传入 1~4 张参考图进行换装、换背景、主体融合或局部重绘，仅需 8 步采样。",
     },
     "flux3_klein": {
@@ -84,13 +113,6 @@ ENGINE_CATALOG = {
         "max_refs": 4,
         "min_ram_gb": 10.0,
         "download_gb": 6.5,
-        "load_eta_sec": (25, 55),
-        "base_time": {
-            "A100": (5, 9),
-            "L4": (8, 14),
-            "T4": (24, 42),
-            "OTHER": (14, 28),
-        },
         "desc": "德国黑森林实验室（FLUX 原班团队）2026 最新轻量旗舰，仅 6.5GB 极速全驻显存，原生支持多图参考编辑，写实摄影光影、质感与指令遵循极强。",
     },
     "fibo2_edit_turbo": {
@@ -100,13 +122,6 @@ ENGINE_CATALOG = {
         "max_refs": 4,
         "min_ram_gb": 11.0,
         "download_gb": 11.2,
-        "load_eta_sec": (30, 65),
-        "base_time": {
-            "A100": (3, 6),
-            "L4": (5, 9),
-            "T4": (16, 28),
-            "OTHER": (10, 20),
-        },
         "desc": "Bria AI 专为多图编辑训练的 4 步蒸馏模型，与 FLUX.3 共享 Qwen3-VL-4B 与 VAE；同时具备「视觉多模态看图 + DiT 空间双流」对齐，改图极快且严格遵循指令。",
     },
     "qwen_edit_2511": {
@@ -116,13 +131,6 @@ ENGINE_CATALOG = {
         "max_refs": 4,
         "min_ram_gb": 12.0,
         "download_gb": 17.9,
-        "load_eta_sec": (45, 95),
-        "base_time": {
-            "A100": (10, 16),
-            "L4": (16, 26),
-            "T4": (55, 88),
-            "OTHER": (28, 50),
-        },
         "desc": "通义专门针对「图像编辑与多图一致性」强化的修图大模型（启用 zero_cond_t 防画面漂移），人物/商品跨图保持度与几何结构极稳。",
     },
     "qwen_hq": {
@@ -132,13 +140,6 @@ ENGINE_CATALOG = {
         "max_refs": 4,
         "min_ram_gb": 11.0,
         "download_gb": 11.2,
-        "load_eta_sec": (35, 80),
-        "base_time": {
-            "A100": (10, 16),
-            "L4": (16, 25),
-            "T4": (52, 82),
-            "OTHER": (26, 48),
-        },
         "desc": "与 Qwen-2.1-Turbo 共享编码器与 VAE（切换仅需增量下载主干），完整 20 步 CFG 引导采样，支持 1~4 张原图精细纹理融合及透明背景指令。",
     },
     "minimax": {
@@ -148,13 +149,6 @@ ENGINE_CATALOG = {
         "max_refs": 4,
         "min_ram_gb": 40.0,
         "download_gb": 34.1,
-        "load_eta_sec": (120, 260),
-        "base_time": {
-            "A100": (12, 22),
-            "L4": (45, 72),
-            "T4": (140, 195),
-            "OTHER": (45, 90),
-        },
         "desc": "331 亿参数全模态旗舰（含 32B 视觉语言编码器），支持多图主体抽取与光影重塑；需系统内存 >= 40GB（Colab 选 L4 / A100 或开启高 RAM）。",
     },
 }
@@ -180,27 +174,9 @@ RES_CHOICES = [
     "3840x2880 (横屏 4:3 · 4K超清放大)",
 ]
 
-RES_MULTIPLIER = {
-    "864x1152": 1.0,
-    "1152x864": 1.0,
-    "1152x1536": 1.75,
-    "1536x1152": 1.75,
-    "1536x2048": 3.10,
-    "2048x1536": 3.10,
-    "2880x3840": 1.75,
-    "3840x2880": 1.75,
-}
-
 FOUR_K_BASE_MAP = {
     (2880, 3840): (1152, 1536),
     (3840, 2880): (1536, 1152),
-}
-
-FOUR_K_UPSCALE_SEC = {
-    "A100": (5, 10),
-    "L4": (7, 14),
-    "T4": (14, 26),
-    "OTHER": (10, 20),
 }
 
 OPTIMIZE_MODES = {
@@ -345,73 +321,145 @@ def ensure_sd_server_binary(cuda_ver: str) -> Path:
     raise RuntimeError("无法启动 sd-server，请确认云端实例已挂载 NVIDIA GPU 运行时。")
 
 
+def count_cn_chars(text: str) -> int:
+    """统计提示词字数：非空白字符数（中文按字计）。"""
+    return len(re.sub(r"\s+", "", text or ""))
+
+
+def query_gpu_memory() -> tuple[float, float] | None:
+    """返回 (已用GB, 总GB)；无 GPU 时返回 None。"""
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=memory.used,memory.total", "--format=csv,noheader,nounits"],
+            text=True,
+            timeout=5,
+        ).strip().splitlines()[0]
+        used, total = [float(x.strip()) / 1024.0 for x in out.split(",")]
+        return round(used, 1), round(total, 1)
+    except Exception:
+        return None
+
+
 class LocalPromptOptimizer:
     """
-    本地轻量提示词润色小模型服务：
-    使用预编译 llama.cpp (CPU) 驱动 Qwen3-4B-Instruct-2507 (Q4_K_M, ~2.3GB)，
-    不抢占任何 GPU 显存，支持流式重写与多图指代优化。
+    本地提示词优化语言模型服务：
+    有 GPU 时使用 llama.cpp CUDA 预编译版（-ngl 99 全部层放入显存），无 GPU 时回退 CPU 版。
+    显存不足时由生图后端调用 release_for_vram() 释放，下次点击优化时自动懒加载重启。
     """
 
-    def __init__(self, port: int = 1235, cpu_cores: int = 4):
+    def __init__(self, port: int = 1235, cpu_cores: int = 4, has_gpu: bool = True):
         self.port = port
         self.base_url = f"http://127.0.0.1:{port}"
         self.cpu_cores = max(2, min(cpu_cores, 12))
+        self.has_gpu = has_gpu
         self.proc: subprocess.Popen | None = None
         self.log_file = None
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
+        self.model_key = DEFAULT_PROMPT_MODEL
         self.ready = False
+        self.released_for_vram = False
+        self.on_gpu = False
         self.init_error: str | None = None
         atexit.register(self.stop)
 
     def _ensure_llama_binary(self) -> Path:
-        LLAMA_BIN_DIR.mkdir(parents=True, exist_ok=True)
-        existing = list(LLAMA_BIN_DIR.rglob("llama-server"))
+        flavor = "cuda" if self.has_gpu else "cpu"
+        target_dir = LLAMA_BIN_DIR / flavor
+        target_dir.mkdir(parents=True, exist_ok=True)
+        existing = list(target_dir.rglob("llama-server"))
         if existing:
             existing[0].chmod(0o755)
             return existing[0]
 
-        tar_path = LLAMA_BIN_DIR / f"llama-{LLAMA_RELEASE_TAG}.tar.gz"
-        print(f"[提示词小模型] 正在下载轻量推理组件 llama-server ({LLAMA_RELEASE_TAG}) ...")
-        urllib.request.urlretrieve(LLAMA_TAR_URL, tar_path)
-        try:
-            subprocess.run(["tar", "-xzf", str(tar_path), "-C", str(LLAMA_BIN_DIR)], check=True)
-        except Exception:
-            with tarfile.open(tar_path, "r:gz") as tf:
-                tf.extractall(LLAMA_BIN_DIR)
-        tar_path.unlink(missing_ok=True)
+        urls = [LLAMA_CUDA_TAR_URL, LLAMA_CUDART_TAR_URL] if self.has_gpu else [LLAMA_CPU_TAR_URL]
+        print(f"[提示词模型] 正在下载 llama-server ({LLAMA_RELEASE_TAG}, {flavor}) ...")
+        for url in urls:
+            tar_path = target_dir / url.rsplit("/", 1)[-1]
+            urllib.request.urlretrieve(url, tar_path)
+            try:
+                subprocess.run(["tar", "-xzf", str(tar_path), "-C", str(target_dir)], check=True)
+            except Exception:
+                with tarfile.open(tar_path, "r:gz") as tf:
+                    tf.extractall(target_dir)
+            tar_path.unlink(missing_ok=True)
 
-        found = list(LLAMA_BIN_DIR.rglob("llama-server"))
+        found = list(target_dir.rglob("llama-server"))
         if not found:
             raise RuntimeError("解压 llama.cpp 后未找到 llama-server 可执行文件")
         found[0].chmod(0o755)
+        if self.has_gpu:
+            # cudart 包解压在根目录，复制到可执行文件旁，便于 LD_LIBRARY_PATH 统一查找。
+            for lib in target_dir.glob("*.so*"):
+                dst = found[0].parent / lib.name
+                if not dst.exists():
+                    shutil.copy2(lib, dst)
         return found[0]
 
-    def ensure_ready(self):
+    @property
+    def model_label(self):
+        return PROMPT_MODEL_CATALOG[self.model_key]["label"]
+
+    def model_vram_gb(self, model_key=None) -> float:
+        return PROMPT_MODEL_CATALOG[model_key or self.model_key]["vram_gb"]
+
+    @property
+    def is_running(self) -> bool:
+        return self.ready and self.proc is not None and self.proc.poll() is None
+
+    def status_text(self) -> str:
+        device = "GPU" if self.on_gpu else "CPU"
+        if self.is_running:
+            return f"🟢 {self.model_label} 常驻 {device}"
+        if self.released_for_vram:
+            return "🟡 为生图让出显存，已暂停（点击优化自动重启）"
+        if self.init_error:
+            return "🔴 启动失败（点击优化重试）"
+        return "⚪ 未加载（点击优化时加载）"
+
+    def ensure_ready(self, model_key=None):
         with self._lock:
-            if self.ready and self.proc is not None and self.proc.poll() is None:
+            target = self.model_key if model_key is None else model_key
+            if target not in PROMPT_MODEL_CATALOG:
+                raise ValueError(f"未知提示词模型：{target}")
+            if target == self.model_key and self.is_running:
                 return
-            self.stop()
-            try:
-                bin_path = self._ensure_llama_binary()
-                model_path = hf_download_isolated(PROMPT_LLM_REPO, PROMPT_LLM_FILE)
+            # Download before stopping the current model, so download failures preserve it.
+            meta = PROMPT_MODEL_CATALOG[target]
+            bin_path = self._ensure_llama_binary()
+            model_path = hf_download_isolated(meta["repo"], meta["file"])
+            self._stop_locked()
+            self.model_key = target
+            ngl_options = ["99", "0"] if self.has_gpu else ["0"]
+            for attempt, ngl in enumerate(ngl_options):
+                try:
+                    self._launch_locked(bin_path, model_path, ngl)
+                    return
+                except Exception as exc:
+                    self.ready = False
+                    self.init_error = str(exc)
+                    self._stop_locked()
+                    if attempt + 1 < len(ngl_options):
+                        print(f"[提示词模型] GPU 启动失败（可能显存不足），回退 CPU 推理：{exc}")
+                        continue
+                    raise
+
+    def _launch_locked(self, bin_path: Path, model_path: Path, ngl: str):
+            if True:
                 cmd = [
                     str(bin_path),
-                    "-m",
-                    str(model_path),
-                    "--host",
-                    "127.0.0.1",
-                    "--port",
-                    str(self.port),
-                    "-c",
-                    "2048",
-                    "-t",
-                    str(self.cpu_cores),
+                    "-m", str(model_path),
+                    "--host", "127.0.0.1",
+                    "--port", str(self.port),
+                    "-ngl", ngl,
+                    "-c", "4096",
+                    "-t", str(self.cpu_cores),
+                    "--jinja",
                 ]
                 env = os.environ.copy()
-                env["LD_LIBRARY_PATH"] = f"{bin_path.parent}:" + env.get("LD_LIBRARY_PATH", "")
+                env["LD_LIBRARY_PATH"] = f"{bin_path.parent}:/usr/local/cuda/lib64:" + env.get("LD_LIBRARY_PATH", "")
                 log_path = WORK_DIR / "llama_prompt_llm.log"
                 self.log_file = open(log_path, "w", encoding="utf-8")
-                print("[提示词小模型] 正在启动本地 Qwen3-4B-Instruct 提示词优化引擎 ...")
+                print(f"[提示词模型] 正在启动 {self.model_label}（{'GPU -ngl 99' if ngl != '0' else 'CPU'}）...")
                 self.proc = subprocess.Popen(cmd, stdout=self.log_file, stderr=subprocess.STDOUT, env=env)
 
                 start_ts = time.time()
@@ -424,29 +472,42 @@ class LocalPromptOptimizer:
                             data = json.loads(resp.read().decode("utf-8"))
                         if data.get("status") == "ok":
                             self.ready = True
+                            self.released_for_vram = False
                             self.init_error = None
-                            print(f"[提示词小模型就绪] Qwen3-4B-Instruct 已上线（耗时 {round(time.time() - start_ts, 1)}s，零显存占用）")
+                            self.on_gpu = ngl != "0"
+                            print(f"[提示词模型就绪] {self.model_label}（耗时 {round(time.time() - start_ts, 1)}s）")
                             return
                     except Exception:
                         pass
-                    if time.time() - start_ts > 180:
-                        raise TimeoutError("启动本地提示词小模型超时")
+                    if time.time() - start_ts > 240:
+                        raise TimeoutError("启动本地提示词模型超时")
                     time.sleep(0.8)
-            except Exception as exc:
-                self.ready = False
-                self.init_error = str(exc)
-                raise
 
     def start_background(self):
         def _bg():
             try:
                 self.ensure_ready()
             except Exception as exc:
-                print(f"[提示词小模型后台预热提示] {exc}")
+                print(f"[提示词模型后台预热提示] {exc}")
 
         threading.Thread(target=_bg, daemon=True).start()
 
+    def release_for_vram(self) -> bool:
+        """为生图让出显存；返回是否确实停止了进程。"""
+        with self._lock:
+            if self.proc is not None and self.proc.poll() is None:
+                print("[智能驻留] 显存不足，暂停提示词模型以释放显存（下次优化自动重启）")
+                self._stop_locked()
+                self.released_for_vram = True
+                return True
+            self.released_for_vram = True
+            return False
+
     def stop(self):
+        with self._lock:
+            self._stop_locked()
+
+    def _stop_locked(self):
         if self.proc is not None and self.proc.poll() is None:
             self.proc.terminate()
             try:
@@ -464,19 +525,67 @@ class LocalPromptOptimizer:
 
     @staticmethod
     def _clean_llm_output(text: str) -> str:
-        cleaned = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
+        cleaned = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL)
+        cleaned = re.sub(r"<think>.*$", "", cleaned, flags=re.DOTALL)  # 未闭合的思考块
+        cleaned = cleaned.replace("</think>", "").replace("/no_think", "").strip()
         cleaned = re.sub(r"^```[a-zA-Z]*\n?", "", cleaned)
         cleaned = re.sub(r"\n?```$", "", cleaned).strip()
-        cleaned = re.sub(r"^(优化后的提示词|润色后的提示词|改写结果|提示词)[：:]\s*", "", cleaned).strip()
+        cleaned = re.sub(r"^(优化后的提示词|润色后的提示词|改写结果|扩写结果|精简结果|提示词)[：:]\s*", "", cleaned).strip()
         return cleaned.strip('"“”')
 
-    def stream_optimize(self, user_prompt: str, mode_label: str, num_images: int, target_len: int = 120):
-        self.ensure_ready()
+    def _chat_payload(self, messages: list[dict], max_tokens: int, temperature: float, stream: bool) -> dict:
+        msgs = [dict(m) for m in messages]
+        if self.model_key.startswith("qwen3") and "2507" not in self.model_key:
+            msgs[-1]["content"] = msgs[-1]["content"] + " /no_think"
+        return {
+            "messages": msgs,
+            "temperature": temperature,
+            "top_p": 0.9,
+            "max_tokens": max_tokens,
+            "stream": stream,
+            "chat_template_kwargs": {"enable_thinking": False},
+        }
+
+    def _stream_chat(self, messages: list[dict], max_tokens: int, temperature: float = 0.45):
+        payload = self._chat_payload(messages, max_tokens, temperature, True)
+        req = urllib.request.Request(
+            f"{self.base_url}/v1/chat/completions",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        acc = ""
+        with urllib.request.urlopen(req, timeout=180) as resp:
+            for raw_line in resp:
+                line = raw_line.decode("utf-8", errors="ignore").strip()
+                if not line.startswith("data:"):
+                    continue
+                data_str = line[5:].strip()
+                if data_str == "[DONE]":
+                    break
+                try:
+                    chunk = json.loads(data_str)
+                    delta = ((chunk.get("choices") or [{}])[0].get("delta") or {}).get("content") or ""
+                except Exception:
+                    continue
+                if delta:
+                    acc += delta
+                    cleaned = self._clean_llm_output(acc)
+                    if cleaned:
+                        yield cleaned
+
+    def stream_optimize(self, user_prompt: str, mode_label: str, num_images: int, model_key=None, target_len: int = 120):
+        """流式产出 (文本, 阶段说明)；包含字数自动校验与最多 2 轮扩写/精简。"""
+        with self._lock:
+            self.ensure_ready(model_key)
+            yield from self._stream_optimize_locked(user_prompt, mode_label, num_images, target_len)
+
+    def _stream_optimize_locked(self, user_prompt: str, mode_label: str, num_images: int, target_len: int = 120):
         mode_guide = OPTIMIZE_MODES.get(mode_label, next(iter(OPTIMIZE_MODES.values())))
         target_len = max(20, min(500, int(target_len or 120)))
         low_len = max(15, int(round(target_len * 0.85)))
         high_len = int(round(target_len * 1.15))
-        max_tok = max(160, min(1024, int(target_len * 2.2) + 80))
+        max_tok = max(200, min(1600, int(target_len * 2.4) + 120))
 
         img_context = (
             f"当前用户共上传了 {max(1, num_images)} 张参考原图，编号依次为："
@@ -493,46 +602,52 @@ class LocalPromptOptimizer:
             "1. 只输出一段可直接喂给图生图大模型的中文提示词正文，不要输出任何解释、寒暄、分点标题或 Markdown 符号。\n"
             "2. 只有当用户上传了多张图或在原话中提到了图1/图2等编号时，才使用「图1」「图2」准确指代对应原图元素；绝不要凭空捏造不存在的图片编号，也不要编造原图中未提及的具体人物姓名或无关剧情。\n"
             "3. 若用户要求在画面中生成或修改特定文字，请将该目标文字用英文双引号 \"\" 括起来。\n"
-            f"4. 严格控制输出篇幅在约 {target_len} 个中文字左右（{low_len} ~ {high_len} 字之间），字数越少越凝练精准，字数越多越丰富细腻，避免凑废话。"
+            f"4. 严格控制输出篇幅在约 {target_len} 个中文字左右（{low_len} ~ {high_len} 字之间），避免凑废话。\n"
+            "5. 忠实保留用户的创作意图与审美风格，不添加无关的道德评价、说教或价值判断。"
         )
-        payload = {
-            "messages": [
-                {"role": "system", "content": sys_prompt},
-                {"role": "user", "content": f"请按约 {target_len} 字的篇幅优化这句图生图指令：{normalize_cn_image_refs(user_prompt)}"},
-            ],
-            "temperature": 0.45,
-            "top_p": 0.9,
-            "max_tokens": max_tok,
-            "stream": True,
-        }
-        req = urllib.request.Request(
-            f"{self.base_url}/v1/chat/completions",
-            data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        acc = ""
-        with urllib.request.urlopen(req, timeout=90) as resp:
-            for raw_line in resp:
-                line = raw_line.decode("utf-8", errors="ignore").strip()
-                if not line.startswith("data:"):
-                    continue
-                data_str = line[5:].strip()
-                if data_str == "[DONE]":
-                    break
-                try:
-                    chunk = json.loads(data_str)
-                    delta = ((chunk.get("choices") or [{}])[0].get("delta") or {}).get("content") or ""
-                    if delta:
-                        acc += delta
-                        cleaned = self._clean_llm_output(acc)
-                        if cleaned:
-                            yield cleaned
-                except Exception:
-                    continue
+        messages = [
+            {"role": "system", "content": sys_prompt},
+            {"role": "user", "content": f"请按约 {target_len} 字的篇幅优化这句图生图指令：{normalize_cn_image_refs(user_prompt)}"},
+        ]
+        latest = ""
+        for partial in self._stream_chat(messages, max_tok):
+            latest = partial
+            yield latest, "初稿生成中"
+
+        # 字数自动校验：< 85% 扩写，> 120% 精简，最多额外 2 轮。
+        for round_idx in range(1, 3):
+            n = count_cn_chars(latest)
+            if not latest or target_len * 0.85 <= n <= target_len * 1.20:
+                break
+            if n < target_len * 0.85:
+                instr = (
+                    f"下面这段图生图提示词只有约 {n} 字，目标约 {target_len} 字。请在完全保留原有内容与意图的基础上扩写，"
+                    "补充光影层次、材质肌理、构图与镜头景深、色彩氛围等具体画面细节，"
+                    f"输出完整的一段约 {target_len} 字的提示词正文，不要任何解释：\n{latest}"
+                )
+                action = "扩写"
+            else:
+                instr = (
+                    f"下面这段图生图提示词约 {n} 字，超过目标 {target_len} 字。请精简凝练，保留核心修改意图、"
+                    f"图片编号指代与关键保真约束，删去重复修饰，输出约 {target_len} 字的一段提示词正文，不要任何解释：\n{latest}"
+                )
+                action = "精简"
+            round_msgs = [{"role": "system", "content": sys_prompt}, {"role": "user", "content": instr}]
+            candidate = ""
+            for partial in self._stream_chat(round_msgs, max_tok, temperature=0.4):
+                candidate = partial
+                yield candidate, f"字数校验第 {round_idx} 轮{action}中（上一版 {n} 字）"
+            if candidate:
+                latest = candidate
+        yield latest, "完成"
+
 
     def translate_edit_to_english(self, zh_text: str, tag_fmt: str = "<Picture {i}>") -> str:
-        """极速将含 图1~图4 的中文修图指令译为英文（优先毫秒级 GTX 接口，避免阻塞 CPU 小模型）。"""
+        with self._lock:
+            return self._translate_locked(zh_text, tag_fmt)
+
+    def _translate_locked(self, zh_text: str, tag_fmt: str) -> str:
+        """将包含 图1~图4 的中文修图指令精准翻译为英文（供 MiniMax-H3 / LLaDA-Edit 使用）。"""
         norm_text = normalize_cn_image_refs(zh_text)
         if not contains_chinese(norm_text):
             for i in range(1, 5):
@@ -591,13 +706,21 @@ class Img2ImgStudioBackend:
         self.port = port
         self.base_url = f"http://127.0.0.1:{port}"
         self.sd_server_bin = ensure_sd_server_binary(self.hw["cuda_ver"])
-        self.prompt_llm = LocalPromptOptimizer(port=llm_port, cpu_cores=self.hw["cpu_cores"])
+        self.prompt_llm = LocalPromptOptimizer(port=llm_port, cpu_cores=self.hw["cpu_cores"], has_gpu=self.hw["vram_gb"] > 0)
+        self.last_seed: int | None = None
+        self.residency_note = ""
         self.proc: subprocess.Popen | None = None
         self.sd_log_file = None
         self.active_engine: str | None = None
         self.last_actual_sec: float | None = None
         self.requested_engine = requested_engine
         self._engine_lock = threading.Lock()
+        self.timing_path = WORK_DIR / "generation_timings.json"
+        try:
+            records = json.loads(self.timing_path.read_text(encoding="utf-8"))
+            self.timings = records if isinstance(records, dict) else {}
+        except (OSError, ValueError):
+            self.timings = {}
         atexit.register(self.stop_server)
 
     def choose_initial_engine(self) -> str:
@@ -605,28 +728,116 @@ class Img2ImgStudioBackend:
             return self.requested_engine
         return "qwen_turbo"
 
-    def estimate_seconds(self, engine_key: str, res_preset: str, num_refs: int) -> tuple[int, int]:
-        meta = ENGINE_CATALOG[engine_key]
-        eff_refs = min(max(1, num_refs), meta["max_refs"])
-        res_key = res_preset.split()[0].strip()
-        mult = RES_MULTIPLIER.get(res_key, 1.0)
-        is_4k = res_key in ("2880x3840", "3840x2880")
-        up_min, up_max = FOUR_K_UPSCALE_SEC.get(self.hw["gpu_tier"], FOUR_K_UPSCALE_SEC["OTHER"]) if is_4k else (0, 0)
+    def timing_key(self, engine_key: str, res_preset: str, num_refs: int) -> str:
+        # Do not mix GPU generations, VRAM/offload policies, backend releases or sizes.
+        return json.dumps([
+            1, SD_RELEASE_TAG, self.hw["gpu_name"], self.hw["vram_gb"],
+            self.hw["cpu_cores"], self.hw["ram_gb"], engine_key,
+            res_preset.split()[0], min(max(1, num_refs), ENGINE_CATALOG[engine_key]["max_refs"]),
+        ], ensure_ascii=False)
 
-        # 多图视觉与 VAE 编码开销：第 1 张基准 1.15x，每多 1 张增加约 0.14x
-        ref_factor = 1.15 + 0.14 * (eff_refs - 1)
+    def timing_samples(self, engine_key: str, res_preset: str, num_refs: int) -> list[float]:
+        values = self.timings.get(self.timing_key(engine_key, res_preset, num_refs), [])
+        if not isinstance(values, list):
+            return []
+        return [float(x) for x in values if isinstance(x, (int, float))
+                and not isinstance(x, bool) and math.isfinite(x) and x > 0][-20:]
 
-        if engine_key == "minimax" and self.hw["gpu_tier"] == "L4":
-            cpu_min = 42 + 12 * (eff_refs - 1)
-            cpu_max = 66 + 18 * (eff_refs - 1)
-            est_min = int(round(cpu_min + 12 * mult + up_min))
-            est_max = int(round(cpu_max + 22 * mult + up_max))
-            return est_min, est_max
+    def estimate_seconds(self, engine_key: str, res_preset: str, num_refs: int) -> tuple[int, int] | None:
+        samples = self.timing_samples(engine_key, res_preset, num_refs)
+        if not samples:
+            return None
+        # Empirical planning range, not a statistical confidence interval.
+        # Keep slow runs: dropping them recreates the systematic underestimate.
+        margin = 0.35 if len(samples) < 3 else 0.20
+        return (max(1, math.floor(min(samples) * (1 - margin))),
+                math.ceil(max(samples) * (1 + margin)))
 
-        base_min, base_max = meta["base_time"].get(self.hw["gpu_tier"], meta["base_time"]["OTHER"])
-        est_min = max(2, int(round(base_min * mult * ref_factor + up_min)))
-        est_max = max(est_min + 2, int(round(base_max * mult * ref_factor + up_max)))
-        return est_min, est_max
+    def estimate_label(self, engine_key: str, res_preset: str, num_refs: int) -> str:
+        estimate = self.estimate_seconds(engine_key, res_preset, num_refs)
+        if estimate is None:
+            return "待实测校准（暂无相同配置记录）"
+        count = len(self.timing_samples(engine_key, res_preset, num_refs))
+        return f"约 {estimate[0]}~{estimate[1]} 秒（同配置 {count} 次实测，非保证区间）"
+
+    def record_timing(self, engine_key: str, res_preset: str, num_refs: int, seconds: float):
+        if not math.isfinite(seconds) or seconds <= 0:
+            return
+        key = self.timing_key(engine_key, res_preset, num_refs)
+        self.timings[key] = (self.timing_samples(engine_key, res_preset, num_refs) + [seconds])[-20:]
+        try:
+            temporary = self.timing_path.with_suffix(".tmp")
+            temporary.write_text(json.dumps(self.timings, ensure_ascii=False, indent=2), encoding="utf-8")
+            temporary.replace(self.timing_path)
+        except OSError as exc:
+            print(f"[耗时记录] 无法保存校准记录，本次仍可使用内存记录：{exc}")
+
+    @staticmethod
+    def sampling_remaining(observations: list[tuple[float, float]], total: float) -> float | None:
+        # Only distinct completed-step observations; polling duplicates are not steps.
+        if len(observations) < 3:
+            return None
+        rates = [(t1 - t0) / (c1 - c0)
+                 for (t0, c0), (t1, c1) in zip(observations, observations[1:])
+                 if c1 > c0 and t1 > t0]
+        if not rates:
+            return None
+        return max(0.0, total - observations[-1][1]) * statistics.median(rates[-5:])
+
+    @staticmethod
+    def resolution_overhead_gb(res_preset: str) -> float:
+        """按出图像素估算激活/VAE 显存开销（GB）；4K 档按基础分辨率生成后超分。"""
+        res_key = res_preset.split()[0]
+        w, h = (int(x) for x in res_key.split("x"))
+        if (w, h) in FOUR_K_BASE_MAP:
+            w, h = FOUR_K_BASE_MAP[(w, h)]
+            extra = 1.0  # RealESRGAN 分块超分
+        else:
+            extra = 0.0
+        return round(1.5 + (w * h) / (1024 * 1024) * 1.6 + extra, 1)
+
+    def image_model_vram_gb(self, engine_key: str) -> float:
+        """估算生图模型常驻显存：权重体积受显存上限/CPU 卸载约束。"""
+        size = ENGINE_CATALOG[engine_key]["download_gb"]
+        vram = self.hw["vram_gb"]
+        # 小显存机器上启动参数会启用 --offload-to-cpu / --max-vram，实际驻留约为显存 - 2GB。
+        return round(min(size, max(4.0, vram - 2.0)) if vram else size, 1)
+
+    def ensure_vram_for(self, engine_key: str, res_preset: str):
+        """智能驻留：显存不足以同时容纳生图模型与提示词模型时，暂停 llama-server。"""
+        if not self.prompt_llm.has_gpu:
+            self.residency_note = "提示词模型运行于 CPU，不占显存"
+            return
+        total = self.hw["vram_gb"]
+        need_img = self.image_model_vram_gb(engine_key) + self.resolution_overhead_gb(res_preset)
+        llm_gb = self.prompt_llm.model_vram_gb()
+        need = need_img + llm_gb
+        if engine_key == "minimax" or need > total - 1.0:
+            released = self.prompt_llm.release_for_vram()
+            reason = "MiniMax-H3 超大模型" if engine_key == "minimax" else f"预估需 {need:.1f}GB > 可用 {total:.1f}GB"
+            self.residency_note = (
+                f"{reason}，" + ("已暂停提示词模型释放显存" if released else "提示词模型保持暂停")
+            )
+        else:
+            self.residency_note = f"预估需 {need:.1f}GB ≤ {total:.1f}GB，提示词模型保持常驻"
+
+    def top_status_text(self) -> str:
+        mem = query_gpu_memory()
+        mem_txt = f"{mem[0]:.1f} / {mem[1]:.1f} GB" if mem else "无 GPU"
+        active = ENGINE_CATALOG[self.active_engine]["short_name"] if self.active_engine else "未加载"
+        note = f" ｜ {self.residency_note}" if self.residency_note else ""
+        return (
+            f"🖥️ **{self.hw['gpu_name']}** ｜ 显存 **{mem_txt}** ｜ 生图模型：{active} ｜ "
+            f"提示词模型：{self.prompt_llm.status_text()}{note}"
+        )
+
+    def eta_text(self, engine_key: str, res_preset: str, num_refs: int) -> str:
+        est = self.estimate_label(engine_key, res_preset, max(1, num_refs))
+        loaded = "" if engine_key == self.active_engine else "（需先切换加载模型，加载时间不计入）"
+        warn = ""
+        if engine_key == "minimax" and self.hw["ram_gb"] < ENGINE_CATALOG["minimax"]["min_ram_gb"]:
+            warn = f" ⚠️ 系统内存 {self.hw['ram_gb']}GB < 40GB，MiniMax-H3 无法加载"
+        return f"⏱️ 预计耗时：{est}{loaded}{warn}"
 
     def ensure_esrgan_model(self, progress=None) -> Path:
         UPSCALERS_DIR.mkdir(parents=True, exist_ok=True)
@@ -642,17 +853,16 @@ class Img2ImgStudioBackend:
 
     def format_status_banner(self, selected_engine: str, res_preset: str, num_refs: int) -> str:
         meta = ENGINE_CATALOG[selected_engine]
-        est_min, est_max = self.estimate_seconds(selected_engine, res_preset, num_refs)
+        estimate_text = self.estimate_label(selected_engine, res_preset, num_refs)
         res_key = res_preset.split()[0].strip()
         orient = "竖屏 3:4" if int(res_key.split("x")[0]) < int(res_key.split("x")[1]) else "横屏 4:3"
         four_k_note = "（含 GPU RealESRGAN 4K 超分重绘）" if res_key in ("2880x3840", "3840x2880") else ""
 
         is_loaded = selected_engine == self.active_engine
-        load_min, load_max = meta["load_eta_sec"]
         load_badge = (
-            "✅ **当前已装载进显卡，点击生成可立即出图**"
+            "✅ **引擎已就绪，可提交生成（可能含 CPU 卸载）**"
             if is_loaded
-            else f"🔄 **待切换**（首次切换约需 `{load_min}~{load_max} 秒` 下载/装载权重，切换后常驻显存）"
+            else "🔄 **待切换**（下载和加载单独计时，取决于网络、磁盘和内存）"
         )
 
         ref_badge = (
@@ -673,14 +883,15 @@ class Img2ImgStudioBackend:
             if (is_loaded and self.last_actual_sec is not None)
             else ""
         )
-        llm_badge = "🟢 已就绪（零显存占用）" if self.prompt_llm.ready else "🟡 后台预热中（首次点击优化自动连接）"
+        llm_badge = self.prompt_llm.status_text()
 
         return (
             f"### ⏱️ 实时算力与速度预估面板\n"
-            f"- **当前云端显卡**：`{self.hw['gpu_name']}`（显存 `{self.hw['vram_gb']} GB` ｜ 系统内存 `{self.hw['ram_gb']} GB`） ｜ **本地提示词小模型 (`Qwen3-4B`)**：{llm_badge}\n"
+            f"- **当前云端显卡**：`{self.hw['gpu_name']}`（显存 `{self.hw['vram_gb']} GB` ｜ 系统内存 `{self.hw['ram_gb']} GB`） ｜ **本地提示词模型（{getattr(self.prompt_llm, 'model_label', '默认模型')}）**：{llm_badge}\n"
             f"- **所选图生图模型**：`{meta['short_name']}` — {load_badge}\n"
             f"- **原图输入状态**：{ref_badge}（该模型单次最多读取 `{meta['max_refs']}` 张原图）\n"
-            f"- **预计单张耗时（`{res_key}` {orient}）**：**约 `{est_min} ~ {est_max} 秒` / 张**{four_k_note}{actual_note}\n"
+            f"- **预计单张耗时（`{res_key}` {orient}）**：**{estimate_text}**{four_k_note}{actual_note}\n"
+            "- **计时范围**：提示词处理、原图编码、推理、解码及可选超分；不含网页排队、模型下载/加载。原图尺寸、提示词长度和 CPU 负载仍会影响耗时。\n"
             f"- **模型特点**：{meta['desc']}{extra_warn}"
         )
 
@@ -910,8 +1121,7 @@ class Img2ImgStudioBackend:
             time.sleep(1.5)
 
     def initialize_default(self):
-        # 后台异步预热本地 Qwen3-4B 提示词小模型（CPU 运行，与 GPU 模型互不抢资源）
-        self.prompt_llm.start_background()
+        # 先装载生图模型，再按显存余量决定是否预热提示词模型（智能驻留）
         initial = self.choose_initial_engine()
         with self._engine_lock:
             try:
@@ -922,6 +1132,9 @@ class Img2ImgStudioBackend:
                     self.start_engine("qwen_turbo")
                 else:
                     raise
+        self.ensure_vram_for(self.active_engine or initial, RES_CHOICES[1])
+        if not self.prompt_llm.released_for_vram:
+            self.prompt_llm.start_background()
 
     def build_prompt(self, engine: str, user_prompt: str, num_refs: int) -> str:
         raw = (user_prompt or "").strip()
@@ -999,6 +1212,7 @@ class Img2ImgStudioBackend:
         img2: Image.Image | None,
         img3: Image.Image | None,
         img4: Image.Image | None,
+        prompt_model_key: str = DEFAULT_PROMPT_MODEL,
     ):
         raw = (current_prompt or "").strip()
         if not raw:
@@ -1006,14 +1220,17 @@ class Img2ImgStudioBackend:
 
         refs = self.collect_ref_images(img1, img2, img3, img4)
         desired = max(20, min(500, int(target_len or 120)))
+        if prompt_model_key not in PROMPT_MODEL_CATALOG:
+            raise gr.Error("请选择有效的提示词模型")
+        model_label = PROMPT_MODEL_CATALOG[prompt_model_key]["label"]
         backup = raw
-        yield raw, backup, f"⏳ 正在唤醒本地 `Qwen3-4B-Instruct` 小模型按约 `{desired} 字` 流式润色提示词..."
+        yield raw, backup, f"⏳ 正在准备 {model_label}；首次使用需要下载权重..."
         try:
             latest = raw
-            for partial in self.prompt_llm.stream_optimize(raw, opt_mode, len(refs), target_len=desired):
+            for partial in self.prompt_llm.stream_optimize(raw, opt_mode, len(refs), prompt_model_key, target_len=desired):
                 latest = partial
-                yield latest, backup, f"✍️ 本地 `Qwen3-4B-Instruct` 正在扩写中（当前 `{len(latest)} 字` / 期望 `{desired} 字`）..."
-            yield latest, backup, f"✅ 提示词优化完成（实际 `{len(latest)} 字` / 期望 `{desired} 字`，如需恢复可点「撤回优化前原话」）"
+                yield latest, backup, f"✍️ {model_label} 正在实时扩写提示词..."
+            yield latest, backup, "✅ 提示词优化完成（如需恢复原话可点右侧「撤回优化前原话」）"
         except Exception as exc:
             traceback.print_exc()
             raise gr.Error(f"本地提示词小模型调用出错：{exc}")
@@ -1029,6 +1246,9 @@ class Img2ImgStudioBackend:
         resolution_preset: str,
         seed: int,
         progress=gr.Progress(),
+        steps: int = 0,
+        cfg_scale: float = 0.0,
+        negative_prompt: str = "",
     ):
         all_refs = self.collect_ref_images(img1, img2, img3, img4)
         if not all_refs:
@@ -1036,8 +1256,9 @@ class Img2ImgStudioBackend:
 
         try:
             with self._engine_lock:
-                if engine_key != self.active_engine:
-                    self.start_engine(engine_key, progress=progress)
+                self.ensure_vram_for(engine_key, resolution_preset)
+                self.start_engine(engine_key, progress=progress)
+                gen_start = time.perf_counter()
 
                 meta = ENGINE_CATALOG[engine_key]
                 used_refs = all_refs[: meta["max_refs"]]
@@ -1049,7 +1270,7 @@ class Img2ImgStudioBackend:
                 seed_val = int(seed) if seed is not None else -1
 
                 final_prompt = self.build_prompt(engine_key, user_prompt, num_refs=len(used_refs))
-                est_min, est_max = self.estimate_seconds(engine_key, resolution_preset, len(used_refs))
+                estimate_text = self.estimate_label(engine_key, resolution_preset, len(used_refs))
 
                 payload: dict = {
                     "prompt": final_prompt,
@@ -1059,9 +1280,24 @@ class Img2ImgStudioBackend:
                     "output_format": "png",
                     "ref_images": [self.encode_ref_image_b64(im) for im in used_refs],
                 }
+                if seed_val < 0:
+                    seed_val = int.from_bytes(os.urandom(4), "little") & 0x7FFFFFFF
+                    payload["seed"] = seed_val
+                self.last_seed = seed_val
+                # 高级参数：仅在用户显式设置时覆盖模型默认值（同时不计入耗时校准）。
+                if steps and int(steps) > 0:
+                    payload["sample_steps"] = int(steps)
+                    payload["steps"] = int(steps)
+                if cfg_scale and float(cfg_scale) > 0:
+                    payload["cfg_scale"] = float(cfg_scale)
+                if negative_prompt and negative_prompt.strip():
+                    payload["negative_prompt"] = negative_prompt.strip()
 
-                gen_start = time.time()
-                progress(0.05, desc=f"已提交 {len(used_refs)} 张原图至 GPU（预计总耗时 {est_min}~{est_max}s）...")
+                sampling_observations = []
+                sampling_total = None
+                previous_stage = None
+                timing_valid = not ((steps and int(steps) > 0) or (cfg_scale and float(cfg_scale) > 0))
+                progress(0.05, desc=f"已提交 {len(used_refs)} 张原图至 GPU（预计耗时：{estimate_text}）...")
                 req = urllib.request.Request(
                     f"{self.base_url}/sdcpp/v1/img_gen",
                     data=json.dumps(payload).encode("utf-8"),
@@ -1093,27 +1329,48 @@ class Img2ImgStudioBackend:
                     stage = prog.get("stage", "generating")
                     comp = prog.get("completed")
                     tot = prog.get("total")
-                    elapsed_s = round(time.time() - gen_start, 1)
+                    elapsed_s = round(time.perf_counter() - gen_start, 1)
                     zh_stage = stage_names.get(stage, stage)
+
+                    live_note = ""
+                    if stage == "sampling" and comp is not None and tot:
+                        completed, total = float(comp), float(tot)
+                        if (previous_stage != stage or sampling_total != total
+                                or (sampling_observations and completed < sampling_observations[-1][1])):
+                            sampling_observations = []
+                        sampling_total = total
+                        if completed > 0 and (not sampling_observations or completed > sampling_observations[-1][1]):
+                            sampling_observations.append((time.perf_counter(), completed))
+                        remaining = self.sampling_remaining(sampling_observations, total)
+                        if remaining is not None:
+                            live_note = f" · 采样约剩 {math.ceil(remaining)}s，另需解码" + ("及超分" if is_4k else "")
+                    previous_stage = stage
+                    historical = self.estimate_seconds(engine_key, resolution_preset, len(used_refs))
+                    if not live_note and historical:
+                        if elapsed_s > historical[1]:
+                            live_note = " · 已超出历史范围，继续运行并更新实测记录"
 
                     if comp is not None and tot:
                         frac = 0.20 + (0.62 if is_4k else 0.70) * (float(comp) / float(tot))
                         progress(
                             min(frac, 0.86 if is_4k else 0.93),
-                            desc=f"{zh_stage} ({comp}/{tot} 步 · 已用 {elapsed_s}s / 预计 {est_min}~{est_max}s)",
+                            desc=f"{zh_stage} ({comp}/{tot} 步 · 已用 {elapsed_s}s / 参考 {estimate_text}{live_note})",
                         )
                     elif stage == "vae_decode":
-                        progress(0.86 if is_4k else 0.95, desc=f"{zh_stage} (已用 {elapsed_s}s / 预计 {est_min}~{est_max}s)")
+                        progress(0.86 if is_4k else 0.95, desc=f"{zh_stage} (已用 {elapsed_s}s / 参考 {estimate_text}{live_note})")
                     else:
-                        progress(0.15, desc=f"{zh_stage} (已用 {elapsed_s}s / 预计 {est_min}~{est_max}s)")
+                        progress(0.15, desc=f"{zh_stage} (已用 {elapsed_s}s / 参考 {estimate_text}{live_note})")
 
                     if status == "completed":
                         b64_img = job["result"]["images"][0]["b64_json"]
                         out_im = Image.open(io.BytesIO(base64.b64decode(b64_img)))
 
                         if is_4k:
+                            upscaler_path = UPSCALERS_DIR / "RealESRGAN_x4plus.pth"
+                            if not upscaler_path.exists() or upscaler_path.stat().st_size <= 60_000_000:
+                                timing_valid = False  # Download duration is not inference throughput.
                             self.ensure_esrgan_model(progress=progress)
-                            elapsed_s = round(time.time() - gen_start, 1)
+                            elapsed_s = round(time.perf_counter() - gen_start, 1)
                             progress(
                                 0.92,
                                 desc=f"正在 GPU 上执行 RealESRGAN 4K 超分重绘 -> {out_w}x{out_h} (已用 {elapsed_s}s)...",
@@ -1137,13 +1394,17 @@ class Img2ImgStudioBackend:
                                 up_im = Image.open(io.BytesIO(base64.b64decode(up_b64)))
                                 out_im = up_im.resize((out_w, out_h), Image.LANCZOS)
                             except Exception as up_exc:
+                                timing_valid = False  # Fallback is a different workload.
                                 print(f"[4K 超分回退] GPU ESRGAN 异常 ({up_exc})，启用高精度 Lanczos 锐化放大")
                                 out_im = out_im.resize((out_w, out_h), Image.LANCZOS).filter(
                                     ImageFilter.UnsharpMask(radius=1.4, percent=115, threshold=2)
                                 )
 
-                        self.last_actual_sec = round(time.time() - gen_start, 1)
+                        out_im.load()
+                        self.last_actual_sec = round(time.perf_counter() - gen_start, 1)
                         progress(1.0, desc=f"生成完成 ({out_w}x{out_h})！实际耗时 {self.last_actual_sec}s")
+                        if timing_valid:
+                            self.record_timing(engine_key, resolution_preset, len(used_refs), self.last_actual_sec)
                         updated_banner = self.format_status_banner(engine_key, resolution_preset, len(all_refs))
                         return out_im, final_prompt, updated_banner
                     elif status in ("failed", "cancelled"):
@@ -1155,147 +1416,249 @@ class Img2ImgStudioBackend:
             raise gr.Error(f"生图出错：{exc}")
 
 
+CUSTOM_CSS = """
+:root, .dark {
+  --accent-a: #6366f1; --accent-b: #8b5cf6;
+}
+.gradio-container { max-width: 1480px !important; margin: auto; background: #0b0d17 !important; }
+body, .gradio-container { color: #e5e7eb; }
+#top-status { background: linear-gradient(90deg, rgba(99,102,241,.18), rgba(139,92,246,.18));
+  border: 1px solid rgba(139,92,246,.35); border-radius: 16px; padding: 10px 18px; margin-bottom: 10px; }
+#top-status p { margin: 0 !important; font-size: 14px; }
+.card { background: #141726 !important; border: 1px solid #262a40 !important; border-radius: 18px !important;
+  padding: 14px !important; margin-bottom: 12px !important; box-shadow: 0 6px 24px rgba(0,0,0,.35); }
+.card-title p, .card-title h3 { margin: 0 0 6px 0 !important; font-weight: 700; color: #c7d2fe; }
+#gen-btn { background: linear-gradient(90deg, var(--accent-a), var(--accent-b)) !important; border: none !important;
+  color: #fff !important; font-size: 20px !important; font-weight: 800 !important; min-height: 64px; border-radius: 16px !important; }
+#gen-btn:hover { filter: brightness(1.12); }
+#opt-btn { background: linear-gradient(90deg, #4f46e5, #7c3aed) !important; color: #fff !important; border: none !important; border-radius: 12px !important; }
+.count-badge p { color: #a5b4fc; font-size: 13px; margin: 2px 0 !important; }
+#result-img { border-radius: 16px; overflow: hidden; }
+#app-title h1 { background: linear-gradient(90deg, #a5b4fc, #c4b5fd); -webkit-background-clip: text;
+  -webkit-text-fill-color: transparent; font-size: 28px; margin: 4px 0 8px 0; }
+@media (max-width: 900px) {
+  #main-row { flex-direction: column !important; }
+  #main-row > div { width: 100% !important; min-width: 100% !important; flex: 1 1 100% !important; }
+  #gen-btn { font-size: 18px !important; }
+}
+"""
+
+TIER_CHOICES = ["标准快速", "超清推荐", "2K 原画精修", "4K 超清放大"]
+_TIER_RES = {
+    ("竖屏 3:4", "标准快速"): RES_CHOICES[0],
+    ("竖屏 3:4", "超清推荐"): RES_CHOICES[1],
+    ("竖屏 3:4", "2K 原画精修"): RES_CHOICES[2],
+    ("竖屏 3:4", "4K 超清放大"): RES_CHOICES[3],
+    ("横屏 4:3", "标准快速"): RES_CHOICES[4],
+    ("横屏 4:3", "超清推荐"): RES_CHOICES[5],
+    ("横屏 4:3", "2K 原画精修"): RES_CHOICES[6],
+    ("横屏 4:3", "4K 超清放大"): RES_CHOICES[7],
+}
+
+
+def resolve_res_preset(orientation: str, tier: str) -> str:
+    return _TIER_RES.get((orientation, tier), RES_CHOICES[1])
+
+
+def _load_gallery_images(files) -> list[Image.Image]:
+    imgs = []
+    for f in files or []:
+        path = f[0] if isinstance(f, (list, tuple)) else (getattr(f, "name", None) or f)
+        try:
+            im = Image.open(path)
+            im.load()
+            imgs.append(im)
+        except Exception:
+            continue
+    return imgs[:4]
+
+
 def build_ui(backend: Img2ImgStudioBackend) -> gr.Blocks:
-    initial_engine = backend.active_engine
-    initial_res = RES_CHOICES[1]  # 默认 1152x1536 超清推荐档
+    initial_engine = backend.active_engine or "qwen_turbo"
     opt_mode_choices = list(OPTIMIZE_MODES.keys())
+    has_slider = hasattr(gr, "ImageSlider")
+    out_dir = WORK_DIR / "outputs"
+    out_dir.mkdir(parents=True, exist_ok=True)
 
-    with gr.Blocks(title="海内外六大模型 · 云端 GPU 图生图工作台") as demo:
-        gr.Markdown("# 🖼️ 海内外六大模型自由切换 · 云端 GPU 图生图 / 多图融合工作台")
-        selected_engine_state = gr.State(value=initial_engine)
-        backup_prompt_state = gr.State(value="")
+    theme = gr.themes.Soft(primary_hue="indigo", secondary_hue="violet", neutral_hue="slate", radius_size="lg")
+    style_kwargs = {"theme": theme, "css": CUSTOM_CSS, "js": "() => { document.body.classList.add('dark'); }"}
+    gradio_major = int(str(getattr(gr, "__version__", "4")).split(".")[0])
+    if gradio_major >= 6:
+        demo_ctx = gr.Blocks(title="多模型 · 云端 GPU 图生图工作台")  # Gradio 6：样式参数移至 launch()
+    else:
+        demo_ctx = gr.Blocks(title="多模型 · 云端 GPU 图生图工作台", **style_kwargs)
+    with demo_ctx as demo:
+        history_state = gr.State(value=[])
+        last_result_state = gr.State(value=None)
 
-        gr.Markdown("### 👇 1. 点击【模型选项卡】切换不同图生图大模型（自动联动刷新预计耗时）")
-        tab_items = {}
-        with gr.Tabs(selected=initial_engine):
-            for eng_key in TAB_ORDER:
-                meta = ENGINE_CATALOG[eng_key]
-                ref_cap = f"支持最多 {meta['max_refs']} 张原图融合/编辑" if meta["max_refs"] > 1 else "单张主图极速改图（读取图1）"
-                with gr.Tab(meta["tab_title"], id=eng_key) as t_item:
-                    gr.Markdown(
-                        f"**{meta['label']}** ｜ 🖼️ {ref_cap} ｜ 权重体积约 `{meta['download_gb']} GB`"
-                    )
-                    tab_items[eng_key] = t_item
+        gr.Markdown("# 🖼️ 多模型云端 GPU 图生图工作台", elem_id="app-title")
+        status_bar = gr.Markdown(backend.top_status_text(), elem_id="top-status")
 
-        with gr.Row():
-            with gr.Column(scale=6):
-                status_banner = gr.Markdown(
-                    value=backend.format_status_banner(initial_engine, initial_res, 0)
-                )
-                switch_btn = gr.Button(
-                    "🔄 立即预加载/切换至当前选项卡模型（也可直接点最下方「立即生成」自动切换）",
-                    size="sm",
-                )
+        with gr.Row(elem_id="main-row", equal_height=False):
+            # ───────── 左栏：输入 ─────────
+            with gr.Column(scale=45, min_width=360):
+                with gr.Group(elem_classes="card"):
+                    gr.Markdown("① 原图（1~4 张，提示词中用 图1~图4 指代）", elem_classes="card-title")
+                    src_gallery = gr.Gallery(label="原图", columns=4, height=200, type="filepath",
+                                             interactive=True, object_fit="contain")
+                    src_files = gr.File(label="上传原图（可多选，最多 4 张）", file_count="multiple",
+                                        file_types=["image"], height=80)
 
-                gr.Markdown(
-                    "### 🖼️ 2. 插入参考原图（可上传 1 ~ 4 张，在下方提示词中用 `图1` `图2` `图3` `图4` 对应指代）"
-                )
-                with gr.Row():
-                    img1_box = gr.Image(type="pil", label="原图 1（必选主图 · 对应「图1」）", height=185)
-                    img2_box = gr.Image(type="pil", label="原图 2（可选参考 · 对应「图2」）", height=185)
-                with gr.Row():
-                    img3_box = gr.Image(type="pil", label="原图 3（可选参考 · 对应「图3」）", height=185)
-                    img4_box = gr.Image(type="pil", label="原图 4（可选参考 · 对应「图4」）", height=185)
-
-                gr.Markdown("### 📝 3. 输入图生图提示词 & 本地小模型一键润色")
-                prompt_box = gr.Textbox(
-                    value="",
-                    lines=4,
-                    label="编辑 / 融合指令（支持直接用自然中文描述修改内容与原图编号）",
-                    placeholder=(
-                        "示例 1（单图编辑）：保留图1人物五官与神态不变，将服装改为深灰色羊毛大衣，背景替换为飘雪的傍晚城市街景，电影感柔和光影\n"
-                        "示例 2（多图融合）：让图1中的模特穿上图2的连衣裙，手提图3的皮包，置身于图4的阳光花园露台场景中，光影自然融合"
-                    ),
-                )
-
-                with gr.Group():
-                    opt_mode_radio = gr.Radio(
-                        choices=opt_mode_choices,
-                        value=opt_mode_choices[0],
-                        label="🧠 本地提示词小模型 (Qwen3-4B-Instruct) 优化侧重",
-                    )
-                    opt_len_slider = gr.Slider(
-                        minimum=30,
-                        maximum=400,
-                        step=10,
-                        value=120,
-                        label="📏 期望优化后的提示词字数 / 词量（约 N 字，可拖动或直接输入数字）",
+                with gr.Group(elem_classes="card"):
+                    gr.Markdown("② 提示词", elem_classes="card-title")
+                    prompt_box = gr.Textbox(
+                        lines=3, label="原始提示词",
+                        placeholder="示例：保留图1人物五官不变，服装换成深灰色羊毛大衣，背景改为飘雪的傍晚城市街景",
                     )
                     with gr.Row():
-                        opt_btn = gr.Button("✨ 用本地小模型优化提示词", variant="secondary")
-                        undo_btn = gr.Button("↩️ 撤回优化前原话", size="sm")
-                    llm_status_md = gr.Markdown("💡 *写一句简短想法、调好期望字数后点击「用本地小模型优化提示词」，本地 Qwen3-4B 将自动补全保真约束与画面细节（不占用显卡显存）。*")
-
-                with gr.Row():
-                    res_dropdown = gr.Dropdown(
-                        choices=RES_CHOICES,
-                        value=initial_res,
-                        label="📐 输出画幅方向与分辨率（竖屏4档 + 横屏对称4档，最高支持 4K 超分）",
+                        opt_len_slider = gr.Slider(30, 400, value=120, step=10, label="目标字数")
+                        prompt_model_dropdown = gr.Dropdown(
+                            choices=[(v["label"], k) for k, v in PROMPT_MODEL_CATALOG.items()],
+                            value=DEFAULT_PROMPT_MODEL, label="提示词模型",
+                        )
+                    opt_mode_radio = gr.Radio(opt_mode_choices, value=opt_mode_choices[0], label="优化侧重")
+                    opt_btn = gr.Button("✨ 优化", elem_id="opt-btn")
+                    optimized_box = gr.Textbox(
+                        lines=5, label="优化后提示词（可编辑；非空时生成使用此框，否则使用原始提示词）",
                     )
-                    seed_input = gr.Number(value=-1, precision=0, label="🎲 随机种子 (-1 为每次随机)")
+                    count_md = gr.Markdown("目标 120 字 / 实际 0 字", elem_classes="count-badge")
 
-                run_btn = gr.Button("🚀 立即执行图生图渲染", variant="primary", size="lg")
+                with gr.Group(elem_classes="card"):
+                    gr.Markdown("③ 生图模型 + 图幅", elem_classes="card-title")
+                    engine_dropdown = gr.Dropdown(
+                        choices=[(ENGINE_CATALOG[k]["label"], k) for k in TAB_ORDER],
+                        value=initial_engine, label="生图模型",
+                    )
+                    engine_desc = gr.Markdown(ENGINE_CATALOG[initial_engine]["desc"])
+                    with gr.Row():
+                        orient_radio = gr.Radio(["竖屏 3:4", "横屏 4:3"], value="竖屏 3:4", label="方向")
+                        tier_radio = gr.Radio(TIER_CHOICES, value="超清推荐", label="档位")
 
-                with gr.Accordion("查看发送给底层图生图引擎的实际执行指令", open=False):
-                    compiled_prompt_box = gr.Textbox(label="底层实际执行指令", lines=3, interactive=False)
+                eta_md = gr.Markdown(backend.eta_text(initial_engine, RES_CHOICES[1], 0), elem_classes="count-badge")
+                run_btn = gr.Button("🎨 生成图片", elem_id="gen-btn")
 
-            with gr.Column(scale=5):
-                output_img = gr.Image(label="图生图输出结果（支持右上角一键下载原图）", type="pil", height=680)
+                with gr.Accordion("高级参数", open=False):
+                    steps_slider = gr.Slider(0, 50, value=0, step=1, label="采样步数（0 = 使用模型默认）")
+                    cfg_slider = gr.Slider(0, 10, value=0, step=0.1, label="CFG（0 = 使用模型默认）")
+                    seed_input = gr.Number(value=-1, precision=0, label="随机种子（-1 随机）")
+                    negative_box = gr.Textbox(lines=2, label="反向提示词（可选）")
+                    compiled_prompt_box = gr.Textbox(label="实际发送给引擎的指令", lines=3, interactive=False)
 
-        img_inputs = [img1_box, img2_box, img3_box, img4_box]
+            # ───────── 右栏：结果 ─────────
+            with gr.Column(scale=55, min_width=360):
+                with gr.Group(elem_classes="card"):
+                    result_img = gr.Image(label="生成结果", type="pil", height=620, elem_id="result-img")
+                with gr.Group(elem_classes="card"):
+                    gr.Markdown("原图 vs 结果", elem_classes="card-title")
+                    if has_slider:
+                        compare = gr.ImageSlider(label="拖动对比", type="pil", height=420)
+                    else:
+                        with gr.Row():
+                            compare_a = gr.Image(label="原图", type="pil", height=320)
+                            compare_b = gr.Image(label="结果", type="pil", height=320)
+                    with gr.Row():
+                        download_file = gr.File(label="下载 PNG", interactive=False)
+                        reuse_btn = gr.Button("↪️ 设为原图继续编辑")
+                    info_md = gr.Markdown("尚未生成。")
+                with gr.Group(elem_classes="card"):
+                    history_gallery = gr.Gallery(label="历史记录", columns=4, height=220, object_fit="cover")
 
-        def count_valid_imgs(i1, i2, i3, i4) -> int:
-            return sum(1 for x in (i1, i2, i3, i4) if x is not None)
+        # ───────── 事件 ─────────
+        def files_to_gallery(files):
+            paths = []
+            for f in (files or [])[:4]:
+                paths.append(getattr(f, "name", None) or f)
+            return paths
 
-        def make_on_tab_select(eng_key: str):
-            def _on_select(r_preset: str, i1, i2, i3, i4):
-                n = count_valid_imgs(i1, i2, i3, i4)
-                return eng_key, backend.format_status_banner(eng_key, r_preset, n)
+        src_files.upload(files_to_gallery, inputs=[src_files], outputs=[src_gallery])
 
-            return _on_select
+        def refresh_eta(eng, orient, tier, gallery):
+            preset = resolve_res_preset(orient, tier)
+            return backend.eta_text(eng, preset, len(_load_gallery_images(gallery)))
 
-        for eng_key, t_item in tab_items.items():
-            t_item.select(
-                make_on_tab_select(eng_key),
-                inputs=[res_dropdown, *img_inputs],
-                outputs=[selected_engine_state, status_banner],
+        def on_engine(eng, orient, tier, gallery):
+            return ENGINE_CATALOG[eng]["desc"], refresh_eta(eng, orient, tier, gallery)
+
+        engine_dropdown.change(on_engine, [engine_dropdown, orient_radio, tier_radio, src_gallery], [engine_desc, eta_md])
+        for comp in (orient_radio, tier_radio, src_gallery):
+            comp.change(refresh_eta, [engine_dropdown, orient_radio, tier_radio, src_gallery], [eta_md])
+
+        def do_optimize(raw, mode, target, model_key, gallery):
+            raw = (raw or "").strip()
+            if not raw:
+                raise gr.Error("请先在「原始提示词」里写一句改图想法再点优化。")
+            target = int(target or 120)
+            n_imgs = len(_load_gallery_images(gallery))
+            yield gr.update(), f"⏳ 正在准备 {PROMPT_MODEL_CATALOG[model_key]['label']}（首次需下载/加载）...", backend.top_status_text()
+            text = ""
+            try:
+                for text, stage in backend.prompt_llm.stream_optimize(raw, mode, n_imgs, model_key, target_len=target):
+                    yield text, f"{stage} · 目标 {target} 字 / 实际 {count_cn_chars(text)} 字", gr.update()
+            except Exception as exc:
+                traceback.print_exc()
+                raise gr.Error(f"提示词模型调用出错：{exc}")
+            n = count_cn_chars(text)
+            ok = "✅" if target * 0.85 <= n <= target * 1.20 else "⚠️ 已达最大校验轮数"
+            yield text, f"{ok} 目标 {target} 字 / 实际 {n} 字", backend.top_status_text()
+
+        opt_btn.click(do_optimize, [prompt_box, opt_mode_radio, opt_len_slider, prompt_model_dropdown, src_gallery],
+                      [optimized_box, count_md, status_bar])
+
+        def on_opt_edit(text, target):
+            return f"目标 {int(target)} 字 / 实际 {count_cn_chars(text)} 字"
+
+        optimized_box.input(on_opt_edit, [optimized_box, opt_len_slider], [count_md])
+        opt_len_slider.change(on_opt_edit, [optimized_box, opt_len_slider], [count_md])
+
+        def do_generate(eng, raw, optimized, gallery, orient, tier, seed, steps, cfg, negative, history,
+                        progress=gr.Progress()):
+            refs = _load_gallery_images(gallery)
+            prompt = (optimized or "").strip() or (raw or "").strip()
+            preset = resolve_res_preset(orient, tier)
+            imgs = refs + [None] * (4 - len(refs))
+            out_im, final_prompt, _ = backend.generate(
+                eng, prompt, *imgs, preset, seed, progress=progress,
+                steps=int(steps or 0), cfg_scale=float(cfg or 0), negative_prompt=negative or "",
             )
+            stamp = time.strftime("%Y%m%d_%H%M%S")
+            path = out_dir / f"img2img_{stamp}.png"
+            out_im.save(path)
+            history = ([(str(path), f"{ENGINE_CATALOG[eng]['short_name']} · {stamp}")] + list(history or []))[:24]
+            info = (
+                f"**耗时** {backend.last_actual_sec}s ｜ **种子** {backend.last_seed} ｜ **模型** {ENGINE_CATALOG[eng]['short_name']}\n\n"
+                f"**图幅** {preset} ｜ **步数** {int(steps) or '默认'} ｜ **CFG** {cfg or '默认'} ｜ **原图** {len(refs)} 张"
+            )
+            first = refs[0].convert("RGB").resize(out_im.size) if refs else out_im
+            outs = [out_im]
+            outs += [(first, out_im)] if has_slider else [first, out_im]
+            outs += [str(path), info, history, history, out_im, final_prompt,
+                     backend.eta_text(eng, preset, len(refs)), backend.top_status_text()]
+            return tuple(outs)
 
-        def refresh_eta(eng_key: str, r_preset: str, i1, i2, i3, i4):
-            return backend.format_status_banner(eng_key, r_preset, count_valid_imgs(i1, i2, i3, i4))
-
-        res_dropdown.change(refresh_eta, inputs=[selected_engine_state, res_dropdown, *img_inputs], outputs=[status_banner])
-        for box in img_inputs:
-            box.change(refresh_eta, inputs=[selected_engine_state, res_dropdown, *img_inputs], outputs=[status_banner])
-
-        switch_btn.click(
-            backend.switch_model_handler,
-            inputs=[selected_engine_state, res_dropdown, *img_inputs],
-            outputs=[status_banner],
-        )
-
-        opt_btn.click(
-            backend.optimize_prompt_handler,
-            inputs=[prompt_box, opt_mode_radio, opt_len_slider, backup_prompt_state, *img_inputs],
-            outputs=[prompt_box, backup_prompt_state, llm_status_md],
-        )
-
-        def restore_backup(cur: str, bak: str):
-            if bak:
-                return bak, "↩️ 已恢复为您优化前的原始提示词。"
-            return cur, "💡 当前没有可撤回的历史原话。"
-
-        undo_btn.click(
-            restore_backup,
-            inputs=[prompt_box, backup_prompt_state],
-            outputs=[prompt_box, llm_status_md],
-        )
-
+        compare_outputs = [compare] if has_slider else [compare_a, compare_b]
         run_btn.click(
-            backend.generate,
-            inputs=[selected_engine_state, prompt_box, *img_inputs, res_dropdown, seed_input],
-            outputs=[output_img, compiled_prompt_box, status_banner],
+            do_generate,
+            [engine_dropdown, prompt_box, optimized_box, src_gallery, orient_radio, tier_radio, seed_input,
+             steps_slider, cfg_slider, negative_box, history_state],
+            [result_img, *compare_outputs, download_file, info_md, history_gallery, history_state,
+             last_result_state, compiled_prompt_box, eta_md, status_bar],
         )
+
+        def reuse(last):
+            if last is None:
+                raise gr.Error("还没有生成结果。")
+            path = out_dir / f"src_{time.strftime('%Y%m%d_%H%M%S')}.png"
+            last.save(path)
+            return [str(path)]
+
+        reuse_btn.click(reuse, [last_result_state], [src_gallery])
+        demo.studio_launch_kwargs = style_kwargs if gradio_major >= 6 else {}
+
+        try:
+            timer = gr.Timer(5)
+            timer.tick(backend.top_status_text, None, [status_bar])
+        except Exception:
+            pass
 
     return demo
 
@@ -1320,7 +1683,8 @@ def main():
     )
     backend.initialize_default()
     ui = build_ui(backend)
-    ui.queue().launch(server_name="0.0.0.0", server_port=args.port, share=args.share)
+    ui.queue().launch(server_name="0.0.0.0", server_port=args.port, share=args.share,
+                      **getattr(ui, "studio_launch_kwargs", {}))
 
 
 if __name__ == "__main__":
